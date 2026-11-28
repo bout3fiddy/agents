@@ -167,9 +167,24 @@ async function runCommand(
   const profile = join(scratch, 'policy.sb')
   const started = Date.now()
 
+  const startupFailure = (error: unknown): CommandResult => ({
+    argv,
+    exitCode: null,
+    output: `Sandbox startup failed: ${error instanceof Error ? error.message : String(error)}`,
+    sandboxStartFailed: true,
+    timedOut: false,
+    aborted: false,
+    truncated: false,
+    durationMs: Date.now() - started,
+  })
+
   try {
     if (!options.host) {
-      await writeFile(profile, await sandboxProfile(workspace, scratch, options.readable))
+      try {
+        await writeFile(profile, await sandboxProfile(workspace, scratch, options.readable))
+      } catch (error) {
+        return startupFailure(error)
+      }
     }
 
     if (signal.aborted) {
@@ -311,7 +326,12 @@ async function runCommand(
         clearTimeout(timer)
         clearTimeout(drainTimer)
         signal?.removeEventListener('abort', cancel)
-        reject(error)
+
+        if (options.host) {
+          reject(error)
+        } else {
+          resolve(startupFailure(error))
+        }
       })
       child.once('exit', (exitCode) => {
         kill()

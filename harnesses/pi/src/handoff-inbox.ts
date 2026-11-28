@@ -101,7 +101,10 @@ export class IncomingConversation {
         .map((c) => `${line(c.check, 80)}: ${line(c.status, 40)}`),
       question: question && line(question, 1000),
       result: line(job?.summary || job?.error || row.reply, 4000) || undefined,
-      blocker: job?.result.hostActions?.map((action) => line(action.reason, 300)).join('; '),
+      blocker: job?.result.hostActions
+        ?.map((a) => line(`${a.capability}: ${a.reason}`, 600))
+        .join('; '),
+      retainedCommit: job?.status === 'needs_attention' && !job.head ? job.wip : undefined,
       commit: job?.head,
       delivery:
         job?.status === 'done' && job.head && job.spec.deliver === 'apply'
@@ -129,6 +132,7 @@ export class IncomingConversation {
       view.result,
       view.blocker,
       view.delivery,
+      view.retainedCommit && `Retained work (not delivered): ${view.retainedCommit}`,
       view.commit && `Local result: ${view.commit}`,
       view.publication,
     ]

@@ -79,11 +79,17 @@ export class Receiver {
           this.mail.markWaiting(item.id)
           continue
         } else if (job.status !== 'running' && job.status !== 'queued') {
-          this.mail.finish(
-            item.id,
-            job.status === 'done' ? 'done' : 'failed',
-            `${job.status}: ${job.summary || job.error || 'Inspect the destination job.'}`,
-          )
+          const checks = job.status === 'needs_attention' && job.result.checks
+          const summary = job.summary || job.error || 'Inspect the destination job.'
+          const reply = [`${job.status}: ${summary}`]
+
+          if (checks && checks.length) {
+            reply.push(
+              `Recorded checks: ${checks.map((c) => `${c.check}: ${c.status}`).join(', ')}`,
+            )
+          }
+
+          this.mail.finish(item.id, job.status === 'done' ? 'done' : 'failed', reply.join('\n'))
         } else if (job.status === 'queued' && Date.now() - Date.parse(job.updatedAt) > 60_000) {
           store.failUnclaimed(job.id)
         } else {

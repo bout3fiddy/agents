@@ -370,9 +370,12 @@ export async function runWorkerCommand(
   return runSandboxed(workspace, argv, timeoutMs, signal, { readable: command.readable })
 }
 
-/** sandbox-exec could not apply its profile, as happens when it is nested. */
+/** Profile preparation, launcher spawn or sandbox_apply failed. Never retry on the host. */
 export function isolationUnavailable(result: CommandResult): boolean {
-  return result.exitCode === 71 && result.output.startsWith('sandbox-exec: sandbox_apply')
+  return (
+    result.sandboxStartFailed === true ||
+    (result.exitCode === 71 && result.output.startsWith('sandbox-exec: sandbox_apply'))
+  )
 }
 
 /** Where a project check runs. A project adapter's runner=host is a repository file: it cannot

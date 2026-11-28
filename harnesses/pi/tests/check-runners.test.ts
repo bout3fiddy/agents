@@ -6,8 +6,14 @@ import test, { type TestContext } from 'node:test'
 import type { Project, ProjectCheck } from '../src/contracts.ts'
 import { dependencyDrift, requireDependencies } from '../src/dependencies.ts'
 import { gitCommand } from '../src/git-command.ts'
-import { createWorkspace, lintFindings, loadProject, verifyProject } from '../src/project.ts'
-import { sandboxProfile } from '../src/sandbox.ts'
+import {
+  createWorkspace,
+  executedReceipt,
+  lintFindings,
+  loadProject,
+  verifyProject,
+} from '../src/project.ts'
+import { runSandboxed, sandboxProfile } from '../src/sandbox.ts'
 
 async function project(t: TestContext, checks: ProjectCheck[]): Promise<Project> {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'pi-check-runners-')))
@@ -31,6 +37,32 @@ const check = (id: string, argv: string[], extra: Partial<ProjectCheck> = {}): P
   kind: 'test',
   timeoutMs: 30_000,
   ...extra,
+})
+
+test('a sandbox that cannot start has a distinct unavailable receipt', async (t) => {
+  const item = await project(t, [])
+  const result = await runSandboxed(join(item.root, 'absent'), ['true'])
+  const receipt = executedReceipt('snapshot', 'contract', result, true)
+  assert.equal(receipt.status, 'unavailable')
+  assert.equal(receipt.blocker, 'sandbox-startup')
+  assert.equal(result.exitCode, null)
+  assert.equal(result.runner, 'sandbox')
+
+  const denied = {
+    ...result,
+    sandboxStartFailed: undefined,
+    exitCode: 71,
+    output: 'sandbox-exec: sandbox_apply: Operation not permitted',
+  }
+  assert.equal(executedReceipt('snapshot', 'contract', denied, true).blocker, 'sandbox-startup')
+  const failed = executedReceipt(
+    'snapshot',
+    'contract',
+    { ...denied, output: 'contract failed' },
+    true,
+  )
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.blocker, undefined)
 })
 
 test('the adapter accepts sandbox and host runners only', async (t) => {

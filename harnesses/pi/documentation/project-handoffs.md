@@ -106,6 +106,37 @@ Pi's agent directory rather than relying on an API key exported by the sending s
    a new request with a new key. If a crash left a link without a committed job, the destination
    reports the missing record rather than starting another worker.
 
+### If a peer build needs a host-only gate (j10)
+
+Read `project_status` at the source or open the terminal row in the destination inbox. A
+`host-only-check` means the gate **exists** but did not run. `missing-required-check` means add the
+missing gate at the destination; `sandbox-startup` means repair the sandbox launcher, not the code.
+The destination retains `receipts.json` under the job UUID's directory and the work-in-progress ref
+`refs/pi/jobs/<uuid>/wip`. A WIP is not an applied result. Older failures such as j10 can still say
+“Configure the missing required checks”; inspect the destination adapter and original receipts.
+
+For the adapter supplied with j10, `repository-verify` is host-only. It installs locked dependency
+sets, uses Node v24.22.3 from a host-home path, installs with Bun, then runs `bin/verify.sh`: repo
+lint, Pi verify (format, lint, types and unit tests), both Bun suites and the Python index check.
+Other required host gates exercise database routing/recovery, a real handoff provider and a pinned
+native board CLI. Changing a runner label does not provision those tools, services or credentials.
+
+- **To verify the peer candidate:** the destination must provision project-owned isolated
+  equivalents for **all** required gates, including the services and pinned artifacts they exercise.
+  Keep peer code away from host files and provider credentials. Verify the exact retained snapshot
+  and collect fresh passing receipts for it. Different bytes, a skipped suite or a manual host run
+  are not evidence for j10. No such verifier is declared in this adapter: leave j10 blocked.
+- **To get the work done independently:** a local user can open an ordinary destination pih session,
+  authorize the desired behavior and specify local write paths. Start a **new** scoped
+  implementation job from known destination-owned files, with its normal execution policy and all
+  required checks. Do not use a peer WIP, patch, command, script or generated tests as inputs. Do
+  not change trust or clear isolation. If the destination also requires isolation, its host-only
+  checks remain blocked. Report the new job ID and its own outcome separately; it cannot pass or
+  amend j10.
+
+Neither reading status nor receiving a peer brief authorizes the second path. Do not retry the
+failed request with a different isolation setting, edit its records or mark it delivered.
+
 Private routing state is in `handoffs-v1/mail.sqlite` under the installed Pi agent directory. Keep
 that directory user-owned and private. The limits are 128 projects, 1,024 retained requests, 8,000
 characters per brief and 4,000 per reply. Full capacity rejects new records. After collecting a

@@ -6,6 +6,7 @@ import {
   type Checkpoint,
   type Project,
   type Receipt,
+  type VerificationBlocker,
   type WorkerEvidence,
   type WorkerRole,
 } from './contracts.ts'
@@ -219,7 +220,7 @@ async function openRun(
   job: Job,
   signal: AbortSignal,
   dispatch: Dispatcher,
-): Promise<Run> {
+): Promise<Run | Outcome> {
   const { spec } = job
   const repo = await openRepository(job.root, store.directory)
 
@@ -245,7 +246,10 @@ async function openRun(
     )
 
     if (missing.length) {
-      throw new Error(`Configure required ${missing.join(', ')} checks in .pi/harness.json`)
+      const reason = `Declare required ${missing.join(', ')} checks in .pi/harness.json.`
+      return attention(`missing-required-check: ${reason}`, {
+        hostActions: [{ capability: 'missing-required-check', reason }],
+      })
     }
   }
 
@@ -378,6 +382,36 @@ async function runChecks(run: Run, after: Map<string, Buffer>): Promise<Receipt[
   return receipts
 }
 
+const verificationActions: Record<VerificationBlocker, string> = {
+  'missing-required-check': 'Declare the missing required gate in .pi/harness.json.',
+  'host-only-check':
+    'These gates declare runner=host and did not run. Provision equivalent project-owned ' +
+    'gates that can run under required isolation; do not replay the candidate on the host. ' +
+    'Otherwise leave it blocked. A destination user may separately authorize a fresh scoped ' +
+    'implementation from local files without importing peer work.',
+  'sandbox-startup':
+    'Restore a working macOS sandbox-exec launcher outside a nested sandbox, then verify ' +
+    'the candidate under its original isolation policy.',
+}
+
+function verificationStop(failures: Receipt[], candidate: Candidate): Outcome | undefined {
+  const hostActions = Object.entries(verificationActions).flatMap(([capability, action]) => {
+    const names = failures.filter((receipt) => receipt.blocker === capability).map((r) => r.check)
+    return names.length ? [{ capability, reason: `${names.join(', ')}: ${action}` }] : []
+  })
+
+  if (!hostActions.length) {
+    return undefined
+  }
+
+  const snapshot = failures[0]!.snapshot
+  const reasons = hostActions.map((a) => `${a.capability}: ${a.reason}`).join(' ')
+  return attention(`Verification blocked for snapshot ${snapshot}. ${reasons}`, {
+    ...report(candidate),
+    hostActions,
+  })
+}
+
 function openingTask(run: Run): string {
   const { job } = run
 
@@ -472,14 +506,22 @@ async function work(run: Run): Promise<Candidate | Outcome> {
 
     const candidate = await inventory(run.workspace)
     const receipts = await runChecks(run, candidate)
+    const checked = {
+      after: candidate,
+      changed: changes(run.before, candidate),
+      evidence,
+      receipts,
+    }
     const failures = failedChecks(receipts, run.project)
 
     if (!failures.length) {
-      return { after: candidate, changed: changes(run.before, candidate), evidence, receipts }
+      return checked
     }
 
-    if (failures.some((receipt) => receipt.status === 'unavailable')) {
-      throw new Error('Configure the missing required checks in .pi/harness.json')
+    const blocked = verificationStop(failures, checked)
+
+    if (blocked) {
+      return blocked
     }
 
     const message = `Required checks failed: ${failures.map((item) => item.check).join(', ')}`
@@ -614,8 +656,16 @@ export async function runJob(
   let run: Run | undefined
 
   try {
-    run = await openRun(store, job, controller.signal, dispatch ?? dispatcher(directory))
-    const outcome = await execute(run)
+    const opened = await openRun(store, job, controller.signal, dispatch ?? dispatcher(directory))
+    let outcome: Outcome
+
+    if ('workspace' in opened) {
+      run = opened
+      outcome = await execute(run)
+    } else {
+      outcome = opened
+    }
+
     return store.finish(id, outcome.status, {
       summary: outcome.summary,
       error: outcome.error ?? '',
