@@ -2,7 +2,7 @@ import type { ExtensionAPI, MessageRenderOptions, Theme } from '@earendil-works/
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui'
 import { buildMessage } from './handoff-disposition.ts'
 import { invariant } from './invariant.ts'
-import { plain, type SidebarEntry, type Tone } from './sidebar-model.ts'
+import { plain, verified, type Check, type SidebarEntry, type Tone } from './sidebar-model.ts'
 
 /**
  * Friendly words for messages the host delivers to the orchestrator. The message content stays
@@ -47,9 +47,33 @@ export const glyphs: Record<Tone, string> = {
   working: '●',
   waiting: '…',
   attention: '!',
+  failed: '✗',
   done: '✓',
   stopped: '■',
   unknown: '?',
+}
+
+/**
+ * The runner records a worker's latest step as the job phase, for example
+ * `implementer: project_edit`. The sidebar names only the stage behind it, never the trace.
+ */
+const stages: Record<string, string> = {
+  starting: 'starting',
+  working: 'working',
+  implementer: 'working',
+  'task-worker': 'working',
+  checking: 'checking',
+  measuring: 'measuring performance',
+  performance: 'measuring performance',
+  delivering: 'delivering',
+}
+
+/** A running job's stage in a word or two. Unknown or empty phases read as working. */
+export function stageWords(phase: string | undefined): string {
+  const lead = plain(phase, 120).split(/[:·]/)[0]!.trim()
+  const words = stages[lead] ?? 'working'
+  invariant(!words.includes(':'), 'A stage never carries a worker trace')
+  return words
 }
 
 function sentence(text: string | undefined, limit = 180) {
@@ -58,10 +82,42 @@ function sentence(text: string | undefined, limit = 180) {
   return (end > 0 ? value.slice(0, end) : value).slice(0, limit)
 }
 
-function checkLines(checks: JobOutcome['checks']) {
-  return (checks ?? [])
-    .slice(0, 16)
-    .map((check) => `${check.status === 'passed' ? '✓' : '✗'} ${check.check}: ${check.status}`)
+function capital(text: string) {
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+
+function present(lines: (string | false | 0 | undefined)[]): string[] {
+  return lines.filter((line): line is string => typeof line === 'string' && line.length > 0)
+}
+
+/** One precise state for a job record and the tone that colors it. */
+function jobState(job: JobOutcome, checks: Check[]): [string, Tone] {
+  const failed = checks.filter((check) => check.status !== 'passed').length
+  const status = job.status ?? 'unknown'
+
+  if (status === 'needs_attention') {
+    if (job.question) {
+      return ['Needs your answer', 'attention']
+    }
+
+    if (job.hostActions?.length) {
+      return ['Blocked · host action needed', 'attention']
+    }
+
+    return failed
+      ? [`Checks failed · ${failed} of ${checks.length}`, 'failed']
+      : ['Needs attention', 'attention']
+  }
+
+  const by = plain(job.cancellation?.by, 40)
+  const words: Record<string, [string, Tone]> = {
+    running: [capital(stageWords(job.phase)), 'working'],
+    queued: ['Queued', 'waiting'],
+    done: [checks.length && !failed ? 'Done · checks passed' : 'Done', 'done'],
+    cancelled: [`Cancelled${by ? ` by ${by}` : ''}`, 'stopped'],
+    closed: ['Closed', 'stopped'],
+  }
+  return words[status] ?? [capital(plain(status, 40).replaceAll('_', ' ')) || 'Unknown', 'unknown']
 }
 
 /** The jobs listed in an outcome message. The content is our own JSON after one guidance line. */
@@ -97,9 +153,7 @@ function delivery(job: JobOutcome) {
 
 export function describeJob(job: JobOutcome, project: string): SidebarEntry {
   const label = plain(job.id, 12) || 'Job'
-  const checks = job.checks ?? []
-  const failed = checks.filter((check) => check.status !== 'passed')
-  const verified = checks.length && !failed.length ? ' · checks passed' : ''
+  const checks = (job.checks ?? []).slice(0, 16).map((c) => ({ name: c.check, status: c.status }))
   const status = job.status ?? 'unknown'
   const action = job.question
     ? `Decide: ${plain(job.question, 300)}`
@@ -108,18 +162,7 @@ export function describeJob(job: JobOutcome, project: string): SidebarEntry {
       : status === 'needs_attention'
         ? `Review: ${sentence(job.error) || 'the job stopped and needs a decision'}`
         : undefined
-  const words: Record<string, [string, Tone]> = {
-    done: [`Finished · ${delivery(job)}${verified}`, 'done'],
-    needs_attention: [
-      failed.length ? `Needs attention · ${failed.length} check(s) failed` : 'Needs attention',
-      'attention',
-    ],
-    cancelled: [`Stopped${job.cancellation?.by ? ` by ${job.cancellation.by}` : ''}`, 'stopped'],
-    closed: ['Closed', 'stopped'],
-    running: [`Running · ${plain(job.phase, 60)}`, 'working'],
-    queued: ['Queued', 'waiting'],
-  }
-  const [state, tone] = words[status] ?? [plain(status, 40), 'unknown' as Tone]
+  const [state, tone] = jobState(job, checks)
   return {
     key: `job:${label}`,
     project,
@@ -127,17 +170,19 @@ export function describeJob(job: JobOutcome, project: string): SidebarEntry {
     state,
     tone,
     ...(action && { action }),
-    detail: [
+    detail: present([
+      status === 'running' &&
+        `Stage: ${stageWords(job.phase)}${job.round ? ` · round ${job.round}` : ''}`,
+      status === 'done' && delivery(job),
       job.summary && `Result: ${job.summary}`,
       job.error && `Reason: ${job.error}`,
-      ...checkLines(job.checks),
-      job.phase && `Last phase: ${job.phase}${job.round ? ` · round ${job.round}` : ''}`,
       job.changed?.length && `Changed: ${job.changed.slice(0, 12).join(', ')}`,
       ...(job.findings ?? []).slice(0, 6).map((finding) => `Finding: ${finding}`),
       ...(job.conflicts ?? []).slice(0, 6).map((path) => `Conflict: ${path}`),
-      job.commit && `Result commit: ${job.commit.slice(0, 12)}`,
       job.cancellation?.reason && `Stop reason: ${job.cancellation.reason}`,
-    ].filter((line): line is string => typeof line === 'string' && line.length > 0),
+    ]),
+    checks,
+    meta: present([job.commit && `Result commit: ${job.commit.slice(0, 12)}`]),
 
     // Callers stamp the time they know: the transcript entry or the job record.
     at: 0,
@@ -159,14 +204,14 @@ export function describeProjectResult(details: ProjectResultDetails, at: number)
       : reply
         ? sentence(reply, 120)
         : 'Answered',
-    tone: failed ? 'attention' : 'done',
+    tone: failed ? 'failed' : 'done',
     ...(failed && { action: 'Read the reason before sending the request again' }),
-    detail: [
-      reply && `Reply: ${reply}`,
+    detail: present([reply && `Reply: ${reply}`]),
+    meta: present([
       details.job && `Destination job: ${details.job} (its details stay private to ${destination})`,
       details.receiver && `Destination receiver: ${details.receiver}`,
       `Request reference: ${details.id.slice(0, 8)}`,
-    ].filter((line): line is string => Boolean(line)),
+    ]),
     at,
   }
 }
@@ -180,14 +225,37 @@ export function describeBuildRequest(details: BuildRequestDetails, at: number): 
     title: `Build request from ${source}`,
     state: brief ? `Received · ${sentence(brief, 110)}` : 'Received',
     tone: 'waiting',
-    detail: [
+    detail: present([
       brief && `Request: ${brief}`,
       'The conversation decides whether to admit it, ask a question or follow existing work.',
       'Its row in the Workers tab shows the current state.',
-      `Request reference: ${details.id.slice(0, 8)}`,
-    ].filter((line): line is string => Boolean(line)),
+    ]),
+    meta: [`Request reference: ${details.id.slice(0, 8)}`],
     at,
   }
+}
+
+type Color = Parameters<Theme['fg']>[0]
+
+/**
+ * The one color a state uses: accent while active, amber when it needs you, red when it failed,
+ * green only for a verified completion. Every state also has a glyph and words.
+ */
+export function toneColor(entry: SidebarEntry): Color {
+  const colors: Record<Tone, Color> = {
+    working: 'accent',
+    waiting: 'text',
+    attention: 'warning',
+    failed: 'error',
+    done: verified(entry) ? 'success' : 'text',
+    stopped: 'muted',
+    unknown: 'muted',
+  }
+  return colors[entry.tone]
+}
+
+export function checkLine(check: Check) {
+  return `${check.status === 'passed' ? '✓' : '✗'} ${check.name}: ${check.status}`
 }
 
 /** A compact transcript card. Monochrome-readable: every state has a glyph and words. */
@@ -215,26 +283,38 @@ export class NoticeCard {
     }
 
     for (const entry of this.entries) {
-      const tone =
-        entry.tone === 'attention' ? 'warning' : entry.tone === 'done' ? 'success' : 'accent'
-      add(`${glyphs[entry.tone]} ${entry.title}`, (text) =>
-        this.theme.fg(tone, this.theme.bold(text)),
-      )
-      add(entry.state, (text) => this.theme.fg('muted', text), '  ')
+      const tone = toneColor(entry)
+      add(`${glyphs[entry.tone]} ${entry.title}`, (text) => this.theme.bold(text))
+      add(entry.state, (text) => this.theme.fg(tone, text), '  ')
 
       if (entry.action) {
-        add(`Action: ${entry.action}`, (text) => this.theme.fg('warning', text), '  ')
+        add(`Needs you: ${entry.action}`, (text) => this.theme.fg('warning', text), '  ')
+      }
+
+      const shown = this.expanded ? entry.detail : entry.detail.slice(0, 1)
+
+      for (const line of shown) {
+        add(line, (text) => this.theme.fg('text', text), '  ')
       }
 
       if (this.expanded) {
-        for (const line of entry.detail) {
-          add(line, (text) => this.theme.fg('dim', text), '  ')
+        for (const check of entry.checks ?? []) {
+          const color = check.status === 'passed' ? 'success' : 'error'
+          add(checkLine(check), (text) => this.theme.fg(color, text), '  ')
+        }
+
+        for (const line of entry.meta ?? []) {
+          add(line, (text) => this.theme.fg('muted', text), '  ')
         }
       }
     }
 
-    if (!this.expanded && this.entries.some((entry) => entry.detail.length) && this.hint) {
-      lines.push(indent + this.theme.fg('dim', `  ${this.hint}`))
+    const more = this.entries.some(
+      (entry) => entry.detail.length > 1 || entry.checks?.length || entry.meta?.length,
+    )
+
+    if (!this.expanded && more && this.hint) {
+      lines.push(indent + this.theme.fg('muted', `  ${this.hint}`))
     }
 
     return lines.map((line) => truncateToWidth(line, Math.max(1, width)))

@@ -81,10 +81,10 @@ test('a live destination sees a running job owned by a separate receiver', async
     const [row] = board.workers().filter((entry) => entry.key === `incoming:${id}`)
     assert.equal(row?.project, 'from catalog')
     assert.equal(row?.title, 'j1 Validate ISBN')
-    assert.match(row?.state ?? '', /^Running/)
+    assert.match(row?.state ?? '', /^(Starting|Working|Checking|Delivering)$/)
     assert.equal(row?.tone, 'working')
     assert.ok(!`${row?.title} ${row?.state}`.includes(id.slice(0, 8)), 'No request ID in the row')
-    assert.ok(row?.detail.some((line) => line.includes('Isolated destination work')))
+    assert.ok(row?.meta?.some((line) => line.includes('Isolated destination work')))
     assert.ok(!widgets.includes('project-incoming'), 'The bottom incoming rows are gone')
     await session.prompt('How is that incoming job doing?')
     assert.match(status, /Validate ISBN/)
@@ -309,7 +309,7 @@ test('linked build admission and fenced answer', { timeout: 20000 }, async (t) =
   const followed = boards[0]!.find(`incoming:${id}`)
   const expanded = followed?.detail.join('\n') ?? ''
   assert.match(expanded, /Linked to the originating conversation/)
-  assert.ok(expanded.includes(question))
+  assert.ok(followed?.action?.includes(question))
   assert.equal(followed?.tone, 'attention')
   assert.match(followed?.action ?? '', /^Answer with \/incoming: Which ISBN edition/)
   action = 'Answer question'

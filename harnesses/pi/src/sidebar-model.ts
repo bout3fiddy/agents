@@ -5,7 +5,10 @@ import { invariant } from './invariant.ts'
  * What the sidebar shows. Every source publishes plain, already-sanitized words; the model only
  * merges, bounds and orders them. Nothing here reads files, starts work or controls a job.
  */
-export type Tone = 'working' | 'waiting' | 'attention' | 'done' | 'stopped' | 'unknown'
+export type Tone = 'working' | 'waiting' | 'attention' | 'failed' | 'done' | 'stopped' | 'unknown'
+
+/** One recorded check receipt. `passed` is the only status that counts as verified. */
+export type Check = { name: string; status: string }
 
 export type SidebarEntry = {
 
@@ -14,16 +17,57 @@ export type SidebarEntry = {
   project: string
   title: string
 
-  /** A few plain words: "Running checks", "Done · applied", "Waiting for your answer". */
+  /** One precise state in a few words: "Checking", "Needs your answer", "Done · checks passed". */
   state: string
   tone: Tone
 
   /** What the user must do, if anything. Actionable entries sort first and never coalesce away. */
   action?: string
 
-  /** Lines shown on demand in the detail pop-out. */
+  /** What is happening, or what came of it. The pop-out shows these first. Never worker traces. */
   detail: string[]
+
+  /** Recorded check receipts, shown as their own section. */
+  checks?: Check[]
+
+  /** Secondary facts such as scope, checkout and references, shown in the pop-out on demand. */
+  meta?: string[]
   at: number
+}
+
+/**
+ * Where a worker row belongs. Anything with an action, or still in flight, is current; settled
+ * rows are done, cancelled or failed, each labeled for what happened, never merged.
+ */
+export type WorkerGroup = 'current' | 'done' | 'cancelled' | 'failed'
+
+export function workerGroup(entry: SidebarEntry): WorkerGroup {
+  if (entry.action) {
+    return 'current'
+  }
+
+  const settled: Partial<Record<Tone, WorkerGroup>> = {
+    done: 'done',
+    stopped: 'cancelled',
+    failed: 'failed',
+  }
+  return settled[entry.tone] ?? 'current'
+}
+
+/**
+ * Where a notice belongs. Exactly one group each: an action keeps a notice under Needs you
+ * whether or not it was read, so reading never hides it and it is never counted twice.
+ */
+export type NoticeGroup = 'needs' | 'unread' | 'read'
+
+export function noticeGroup(notice: Notice): NoticeGroup {
+  return notice.action ? 'needs' : notice.unread ? 'unread' : 'read'
+}
+
+/** Done with at least one check receipt and every receipt passed: the only green state. */
+export function verified(entry: SidebarEntry): boolean {
+  const checks = entry.checks ?? []
+  return entry.tone === 'done' && checks.length > 0 && checks.every((c) => c.status === 'passed')
 }
 
 export type Notice = SidebarEntry & { source: string; unread: boolean; repeats: number }
@@ -32,17 +76,19 @@ export const sidebarLimits = {
   workers: 24,
   notices: 40,
   detailLines: 80,
+  checks: 32,
   lineChars: 600,
   titleChars: 160,
 }
 
 const toneRank: Record<Tone, number> = {
   attention: 0,
-  working: 1,
-  waiting: 2,
-  unknown: 3,
-  done: 4,
-  stopped: 5,
+  failed: 1,
+  working: 2,
+  waiting: 3,
+  unknown: 4,
+  done: 5,
+  stopped: 6,
 }
 
 /** One line of display text: no escape sequences, controls or line breaks; bounded length. */
@@ -55,8 +101,21 @@ export function plain(value: unknown, limit = sidebarLimits.lineChars): string {
     .slice(0, limit)
 }
 
+function lines(values: string[] | undefined) {
+  return (values ?? [])
+    .map((line) => plain(line))
+    .filter(Boolean)
+    .slice(0, sidebarLimits.detailLines)
+}
+
 function clean(entry: SidebarEntry): SidebarEntry {
   invariant(entry.key.length > 0, 'A sidebar entry needs a stable key')
+  invariant(entry.tone in toneRank, 'A sidebar entry has a known tone')
+  const checks = (entry.checks ?? []).slice(0, sidebarLimits.checks).map((check) => ({
+    name: plain(check.name, 80) || 'check',
+    status: plain(check.status, 40) || 'unknown',
+  }))
+  const meta = lines(entry.meta)
   return {
     key: entry.key,
     project: plain(entry.project, 80) || 'This project',
@@ -64,10 +123,9 @@ function clean(entry: SidebarEntry): SidebarEntry {
     state: plain(entry.state, 120),
     tone: entry.tone,
     ...(entry.action && { action: plain(entry.action) }),
-    detail: entry.detail
-      .map((line) => plain(line))
-      .filter(Boolean)
-      .slice(0, sidebarLimits.detailLines),
+    detail: lines(entry.detail),
+    ...(checks.length > 0 && { checks }),
+    ...(meta.length > 0 && { meta }),
     at: Number.isFinite(entry.at) ? entry.at : 0,
   }
 }
@@ -107,11 +165,9 @@ export class SidebarModel {
     return result
   }
 
-  /** Workers still in flight or waiting on someone. */
+  /** Current workers: in flight or waiting on someone. */
   active(): number {
-    return this.workers().filter((entry) =>
-      ['working', 'waiting', 'attention'].includes(entry.tone),
-    ).length
+    return this.workers().filter((entry) => workerGroup(entry) === 'current').length
   }
 
   /**
@@ -160,6 +216,13 @@ export class SidebarModel {
 
   unread(): number {
     return this.items.filter((item) => item.unread).length
+  }
+
+  /** The Notifications badge: Needs you plus Unread. Groups are exclusive, so none counts twice. */
+  badge(): number {
+    const count = this.items.filter((item) => noticeGroup(item) !== 'read').length
+    invariant(count <= this.items.length, 'The badge counts each notice at most once')
+    return count
   }
 
   markRead(key: string) {

@@ -77,11 +77,12 @@ are offered oldest first. Closing or losing the selected viewer releases undecid
 background receiver. If both processes disappear, the idle originating session can wake a receiver;
 otherwise reopen pih at the destination. Once claimed, late viewers can inspect but not readmit it.
 
-As work proceeds its row in the sidebar's **Workers** tab updates, for example **j10 Validate ISBN ·
-from catalog · Running**. Progress does not wake the model. Ask **“How is that incoming build
-doing?”** for the jobs followed here, or ask about the project inbox for all incoming requests.
-Requests this conversation sent appear there too, as **to catalog** rows built from the request
-receipt only: state, receiver presence (`live`, `starting` or `offline`) and the reply. The
+As work proceeds its row in the sidebar's **Workers** tab updates, for example **● Checking · j10
+Validate ISBN**, with **from catalog** shown when the row is selected. Progress does not wake the
+model. Ask **“How is that incoming build doing?”** for the jobs followed here, or ask about the
+project inbox for all incoming requests. Build requests this conversation sent appear there too, as
+**Build catalog: …** rows built from the request receipt only: state, receiver presence (`live`,
+`starting` or `offline`) and the reply. An answered discussion appears only under Notifications. The
 destination's job details stay private to it.
 
 If catalog is following up on a request originally sent **from** this checkout, include that

@@ -25,14 +25,16 @@ import {
   type ProjectResultDetails,
 } from './sidebar-notices.ts'
 import {
+  chatColumns,
   DetailView,
+  railFits,
+  railLimits,
+  SidebarFolds,
   SidebarIndicator,
   SidebarView,
   sidebarColumns,
-  wideColumns,
   type SidebarTab,
 } from './sidebar-ui.ts'
-import { WorkersCatalog } from './workers-data.ts'
 
 /** Marks a layout root this extension wrapped, holding Pi's own root. Survives reloads. */
 const baseRoot = Symbol.for('pi-harness.sidebar.base-root')
@@ -40,16 +42,6 @@ const transcriptWindow = 200
 const settledJobs = 6
 
 type Wrapped = Component & { [baseRoot]?: Component }
-
-function ago(at: string) {
-  const seconds = Math.max(0, Math.round((Date.now() - Date.parse(at)) / 1000))
-
-  if (!Number.isFinite(seconds)) {
-    return 'time unknown'
-  }
-
-  return seconds < 90 ? `${seconds}s ago` : `${Math.round(seconds / 60)} min ago`
-}
 
 type Focus = { getFocusedComponent?(): Component | null }
 
@@ -59,7 +51,12 @@ type Focus = { getFocusedComponent?(): Component | null }
  * own behavior. Pi exposes `setLayoutRoot` but not a getter; the field is read by name and its
  * presence is pinned by a test. Without a viewport renderer the sidebar falls back to a drawer.
  */
-export function attachSidebar(tui: TUI, view: Component, visible: (width: number) => boolean) {
+export function attachSidebar(
+  tui: TUI,
+  view: Component,
+  visible: (width: number) => boolean,
+  columns = sidebarColumns,
+) {
   if (!isViewportTUI(tui)) {
     return false
   }
@@ -70,10 +67,11 @@ export function attachSidebar(tui: TUI, view: Component, visible: (width: number
     return false
   }
 
+  // The chat and editor keep the left edge; the sidebar is the rightmost column.
   const base = current[baseRoot] ?? current
   const root: Wrapped = new HStack([
-    { component: view, basis: sidebarColumns, shrink: 0, visible: (v) => visible(v.width) },
     { component: base, basis: 0, grow: 1, shrink: 1, minSize: 20 },
+    { component: view, basis: columns, shrink: 0, visible: (v) => visible(v.width) },
   ])
   root[baseRoot] = base
   tui.setLayoutRoot(root)
@@ -92,6 +90,23 @@ export function detachSidebar(tui: TUI) {
   }
 }
 
+/** The narrowest pop-out placed beside the panel; below it the pop-out uses the full width. */
+const besideColumns = 40
+
+/**
+ * Where a pop-out goes: just left of the panel at the right edge, inside the terminal. When
+ * too little room is left beside the panel, it uses the available width and covers the panel.
+ */
+export function detailPlacement(columns: number, panel: number) {
+  invariant(Number.isInteger(columns) && columns > 0, 'The terminal has columns')
+  invariant(Number.isInteger(panel) && panel >= 0, 'The panel width is a column count')
+  const beside = columns - panel - 1
+  const width = Math.min(76, beside >= besideColumns ? beside : columns)
+  const col = beside >= besideColumns ? beside - width : columns - width
+  invariant(col >= 0 && col + width <= columns, 'The pop-out stays on screen')
+  return { anchor: 'top-left' as const, col, width, maxHeight: '90%' as const }
+}
+
 function attached(tui: TUI) {
   return Boolean(isViewportTUI(tui) && (Reflect.get(tui, 'layoutRoot') as Wrapped)?.[baseRoot])
 }
@@ -101,11 +116,12 @@ function workEntry(job: Job): SidebarEntry {
   return {
     ...entry,
     key: `work:${job.id}`,
-    detail: [
-      ...entry.detail,
+    meta: [
+      ...(entry.meta ?? []),
       `Mode: ${job.spec.mode} · delivery: ${job.spec.deliver}`,
       `Write scope: ${job.spec.writePaths.slice(0, 8).join(', ') || 'read only'}`,
       `Checkout: ${job.root}`,
+      'Open /workers to inspect the worker conversation.',
     ],
     at: Date.parse(job.updatedAt),
   }
@@ -175,13 +191,18 @@ export function registerSidebar(
   let detail: { handle: OverlayHandle; view: DetailView } | undefined
   let drawn = -1
   let failure = ''
-  const extras = new Map<string, string[]>()
+  let rail = sidebarColumns
+  let wide = false
+  const folds = new SidebarFolds()
   const project = () => (ctx ? basename(ctx.cwd) : 'This project')
   const rows = () => tui?.terminal.rows ?? 24
   const content = () => model.workers().length > 0 || model.notices().length > 0
   const shown = () => preference === 'shown' || (preference === 'auto' && content())
-  const sideBySide = () =>
-    Boolean(tui && attached(tui) && tui.terminal.columns >= wideColumns && shown())
+  const drawerColumns = () => rail + 4
+
+  // Idempotent for one width, so the layout and the focus logic agree within a frame.
+  const visible = (columns: number) => shown() && (wide = railFits(columns, rail, wide))
+  const sideBySide = () => Boolean(tui && attached(tui) && visible(tui.terminal.columns))
   const focusedComponent = () => (tui as Focus | undefined)?.getFocusedComponent?.() ?? null
 
   registerNoticeRenderers(pi, project)
@@ -204,58 +225,16 @@ export function registerSidebar(
     }
 
     detail?.handle.hide()
-    const column = sideBySide() ? sidebarColumns : drawer ? Math.min(sidebarColumns + 4, 40) : 0
-    const width = Math.max(30, Math.min(76, tui.terminal.columns - column - 1))
-    const card = new DetailView(model, key, () => extras.get(key) ?? [], theme, rows, closeDetail)
-    const handle = tui.showOverlay(card, {
-      anchor: 'top-left',
-      col: Math.max(0, Math.min(column, tui.terminal.columns - width)),
-      row: 1,
-      width,
-      maxHeight: '90%',
-    })
+    const columns = tui.terminal.columns
+    const card = new DetailView(model, key, theme, rows, closeDetail)
+    const handle = tui.showOverlay(card, { ...detailPlacement(columns, panelColumns()), row: 1 })
     detail = { handle, view: card }
-    void loadActivity(key)
     tui.requestRender()
   }
 
-  /** Latest worker activity for one local job, read only while its detail is open. */
-  async function loadActivity(key: string) {
-    const session = ctx && liveSession(ctx)
-
-    if (!ctx || !session || !key.startsWith('work:')) {
-      return
-    }
-
-    const job = key.slice('work:'.length)
-    const rowsOfJob = (await new WorkersCatalog(ctx.cwd, undefined, session).list()).filter(
-      (row) => row.info.taskId === job,
-    )
-
-    // A queued or checking job has a placeholder row and no worker process of its own.
-    const workers = rowsOfJob.filter((row) => !row.job)
-    const latest = workers.find((row) => row.active) ?? workers[0]
-    const placeholder = rowsOfJob.find((row) => row.job)
-    const activity = latest && `${latest.state.tool ?? latest.state.stage}`
-    const lines = latest
-      ? [
-          '',
-          `Worker: ${latest.info.role} · ${latest.info.model} · ${latest.state.status}`,
-          `Latest activity: ${activity} · ${ago(latest.state.updatedAt)}`,
-          latest.state.summary ? `Worker note: ${latest.state.summary}` : '',
-          'Open /workers for the full worker conversation.',
-        ]
-      : [
-          '',
-          placeholder
-            ? `No worker process is running now; the job is at ${placeholder.state.stage}.`
-            : 'No worker activity recorded yet.',
-        ]
-    extras.set(
-      key,
-      lines.filter((line, index) => index === 0 || line),
-    )
-    tui?.requestRender()
+  /** Columns the sidebar or its drawer covers at the right edge; the pop-out stays left of it. */
+  function panelColumns() {
+    return sideBySide() ? rail : drawer ? drawerColumns() : 0
   }
 
   function leave(forward?: string) {
@@ -286,19 +265,19 @@ export function registerSidebar(
       return
     }
 
-    const panel = new SidebarView(model, theme, rows, { open: openDetail, leave })
+    const panel = new SidebarView(model, theme, rows, { open: openDetail, leave }, folds)
     panel.switchTo(tab ?? view?.tab ?? 'workers')
     returnFocus = focusedComponent()
-    const width = Math.min(sidebarColumns + 4, tui.terminal.columns)
+    const width = Math.min(drawerColumns(), tui.terminal.columns)
     drawer = {
       view: panel,
-      handle: tui.showOverlay(panel, { anchor: 'top-left', width, maxHeight: '100%' }),
+      handle: tui.showOverlay(panel, { anchor: 'top-right', width, maxHeight: '100%' }),
     }
   }
 
   function open(context: ExtensionContext, tab?: SidebarTab) {
     if (!tui || !view || context.mode !== 'tui') {
-      const summary = `Workers ${model.active()} active · ${model.unread()} new notification(s)`
+      const summary = `Workers ${model.active()} current · ${model.badge()} new notification(s)`
       context.ui.notify(`${summary}. The sidebar needs the interactive terminal.`, 'info')
       return
     }
@@ -359,10 +338,6 @@ export function registerSidebar(
       model.setWorkers('jobs', localWorkers(context))
       scan(context, false)
 
-      if (detail) {
-        void loadActivity(detail.view.key)
-      }
-
       if (model.revealKey) {
         const key = model.revealKey
         model.revealKey = undefined
@@ -400,15 +375,34 @@ export function registerSidebar(
     ctx = undefined
   }
 
+  /**
+   * Explicit width control; there is no drag handle. The width is clamped, and the rail shows
+   * beside the chat only while the chat keeps its 80 columns.
+   */
+  function resize(context: ExtensionContext, choice: 'wider' | 'narrower' | 'reset') {
+    const step = { wider: railLimits.step, narrower: -railLimits.step, reset: 0 }[choice]
+    const next = choice === 'reset' ? sidebarColumns : rail + step
+    rail = Math.max(railLimits.min, Math.min(railLimits.max, next))
+    invariant(rail >= railLimits.min && rail <= railLimits.max, 'The rail width is clamped')
+
+    if (tui && view && attached(tui)) {
+      attachSidebar(tui, view, visible, rail)
+    }
+
+    const limit =
+      rail === railLimits.max ? ' (widest)' : rail === railLimits.min ? ' (narrowest)' : ''
+    const fit = `it shows beside the chat from ${chatColumns + rail} terminal columns`
+    context.ui.notify(`Sidebar width ${rail} columns${limit}; ${fit}.`, 'info')
+  }
+
   function mount(context: ExtensionContext) {
     context.ui.setWidget(
       'pi-sidebar',
       (renderer, colors) => {
         tui = renderer
         theme = colors
-        view = new SidebarView(model, colors, rows, { open: openDetail, leave })
-        const visible = (width: number) => width >= wideColumns && shown()
-        attachSidebar(renderer, view, visible)
+        view = new SidebarView(model, colors, rows, { open: openDetail, leave }, folds)
+        attachSidebar(renderer, view, visible, rail)
         const indicator = new SidebarIndicator(
           model,
           colors,
@@ -423,7 +417,7 @@ export function registerSidebar(
               const current = view
               queueMicrotask(() => {
                 if (current === view && !attached(renderer)) {
-                  attachSidebar(renderer, current, visible)
+                  attachSidebar(renderer, current, visible, rail)
                 }
               })
             }
@@ -473,9 +467,11 @@ export function registerSidebar(
     }
   })
   pi.registerCommand('sidebar', {
-    description: 'Focus the Workers and Notifications sidebar; add workers, notifications or hide',
+    description:
+      'Focus the Workers and Notifications sidebar; workers, notifications, show, hide, ' +
+      'wider, narrower or reset',
     getArgumentCompletions: (prefix) =>
-      ['workers', 'notifications', 'show', 'hide']
+      ['workers', 'notifications', 'show', 'hide', 'wider', 'narrower', 'reset']
         .filter((value) => value.startsWith(prefix.trim()))
         .map((value) => ({ value, label: value })),
     async handler(args, context) {
@@ -488,10 +484,15 @@ export function registerSidebar(
         preference = 'shown'
       } else if (choice === 'workers' || choice === 'notifications') {
         open(context, choice)
+      } else if (choice === 'wider' || choice === 'narrower' || choice === 'reset') {
+        resize(context, choice)
       } else if (!choice) {
         open(context)
       } else {
-        context.ui.notify('Use /sidebar, /sidebar workers, notifications, show or hide.', 'info')
+        context.ui.notify(
+          'Use /sidebar, or /sidebar workers, notifications, show, hide, wider, narrower, reset.',
+          'info',
+        )
       }
 
       tui?.requestRender()

@@ -1,27 +1,78 @@
 import assert from 'node:assert/strict'
 import { mkdir, realpath, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import test from 'node:test'
+import { sliceByColumn, visibleWidth } from '@earendil-works/pi-tui'
 import { createHarness } from '../src/extension.ts'
 import { HandoffStore } from '../src/handoff-store.ts'
 import { jobStore } from '../src/job-tools.ts'
 import { SidebarModel } from '../src/sidebar-model.ts'
+import { chatColumns, railLimits, sidebarColumns } from '../src/sidebar-ui.ts'
 import { captureSession } from './session-support.ts'
 import { fixture } from './support.ts'
 import { interactive, locate, VirtualTerminal, type Screen } from './terminal-support.ts'
 
 const escape = '\x1b'
-const down = '\x1b[B'
+const up = '\x1b[A'
 const enter = '\r'
 const border = '│'
 
-/** The sidebar column is beside the chat: every row has its border in the same cell. */
-function sideBySide(view: Screen) {
-  return view.lines.every((line) => [...line][33] === border)
+/** Display cells of the right-hand rail on a terminal this wide: its border, then its text. */
+type Geometry = { columns: number; rail: number }
+const railStart = ({ columns, rail }: Geometry) => columns - rail
+
+/** The rail is right of the chat: every row has its border in the same display cell. */
+function besideChat(view: Screen, at: Geometry) {
+  return view.lines.every((line) => sliceByColumn(line, railStart(at), 1, true) === border)
 }
 
-function sidebarCells(view: Screen) {
-  return view.lines.map((line) => [...line].slice(0, 33).join('')).join('\n')
+function railText(view: Screen, at: Geometry) {
+  const start = railStart(at) + 1
+  return view.lines.map((line) => sliceByColumn(line, start, at.rail - 1)).join('\n')
+}
+
+function chatText(view: Screen, at: Geometry) {
+  return view.lines.map((line) => sliceByColumn(line, 0, railStart(at))).join('\n')
+}
+
+/** Screen cell of text inside the rail only, so the same words in the chat never match. */
+function locateInRail(view: Screen, text: string, at: Geometry) {
+  const start = railStart(at) + 1
+
+  for (const [y, line] of view.lines.entries()) {
+    const cells = sliceByColumn(line, start, at.rail - 1)
+    const x = cells.indexOf(text)
+
+    if (x >= 0) {
+      return { x: start + visibleWidth(cells.slice(0, x)), y }
+    }
+  }
+
+  throw new Error(`Not in the rail: ${text}\n${view.text}`)
+}
+
+/** Wrapped rows read as one line of words. */
+const flat = (text: string) => text.replace(/\s+/g, ' ')
+
+/** A pop-out's words without its frame and close button, so a wrapped title reads whole. */
+const words = (text: string) => flat(text.replaceAll('│', ' ').replace('[× Close]', ' '))
+
+/** The open pop-out's cells only, from its top corner to its bottom corner. */
+function popout(view: Screen) {
+  const corner = locate(view, '╭')
+  const top = view.lines[corner.y]!
+  const width = visibleWidth(top.slice(0, top.indexOf('╮') + 1)) - corner.x
+  const bottom = view.lines.findIndex((line, y) => y > corner.y && line.includes('╰'))
+  assert.ok(bottom > corner.y, view.text)
+  const cells = view.lines.slice(corner.y, bottom + 1)
+  return { ...corner, width, text: cells.map((l) => sliceByColumn(l, corner.x, width)).join('\n') }
+}
+
+/** Text that only a worker trace would put in the rail or its pop-out. */
+const traces = ['project_edit', 'implementer:', 'Latest activity', 'Worker note']
+
+function traceFree(text: string) {
+  return traces.every((trace) => !text.includes(trace))
 }
 
 function restore(name: string, value: string | undefined) {
@@ -32,11 +83,9 @@ function restore(name: string, value: string | undefined) {
   }
 }
 
-function chatCells(view: Screen) {
-  return view.lines.map((line) => [...line].slice(34).join('')).join('\n')
-}
+const similar = 'Refactor the ISBN validation pipeline used by the catalog'
 
-test('sidebar journey in the real fullscreen terminal', { timeout: 60000 }, async (t) => {
+test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, async (t) => {
   const { root, base } = await fixture()
   const checkout = await realpath(root)
   const agentDir = join(base, 'agent')
@@ -76,8 +125,20 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 60000 }, asyn
       return [{ type: 'text', text: 'Noted.' }]
     },
   )
-  const terminal = new VirtualTerminal(120, 36)
+  const terminal = new VirtualTerminal(120, 40)
   const ui = await interactive(session, terminal)
+  const at = { columns: 120, rail: sidebarColumns }
+  const size = (columns: number, rows = 40) => {
+    at.columns = columns
+    terminal.setSize(columns, rows)
+  }
+  const beside = (v: Screen) => besideChat(v, at)
+  const rail = (v: Screen) => railText(v, at)
+  const chat = (v: Screen) => chatText(v, at)
+  const command = (text: string) => {
+    terminal.type(text)
+    terminal.key(enter)
+  }
   t.after(async () => {
     ui.stop()
     await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
@@ -88,10 +149,11 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 60000 }, asyn
 
   // Nothing to show yet: the chat keeps the whole width.
   let view = await ui.until('startup', (v) => v.text.includes('Pi harness'))
-  assert.ok(!sideBySide(view), view.text)
+  assert.ok(!beside(view), view.text)
   assert.ok(!view.text.includes('Global Pi'), 'The isolated agent directory has no receipt')
 
-  // Real job records for this session: one running, one blocked on a decision, one done.
+  // Real job records for this session. A running job's phase is the runner's own worker trace;
+  // only plain stage words may reach the screen. Two long titles share their first words.
   const store = jobStore(checkout)
   const sessionId = session.sessionManager.getSessionId()
   const spec = {
@@ -101,26 +163,27 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 60000 }, asyn
     writePaths: ['src/**'],
     model: 'capture/capture',
   }
-  const running = store.create({
-    root: checkout,
-    session: sessionId,
-    spec: { ...spec, title: 'Add ISBN parser' },
-  })
-  assert.ok(store.claim(running.id, process.pid))
-  store.update(running.id, { phase: 'checks' })
-  const blocked = store.create({
-    root: checkout,
-    session: sessionId,
-    spec: { ...spec, title: 'Pick ISBN edition' },
-  })
-  assert.ok(store.claim(blocked.id, process.pid))
-  const question = 'Should the validator accept ISBN-10 as well?'
+  const job = (title: string) => {
+    const created = store.create({ root: checkout, session: sessionId, spec: { ...spec, title } })
+    assert.ok(store.claim(created.id, process.pid))
+    return created
+  }
+  const running = job('Add ISBN parser')
+  store.update(running.id, { phase: 'implementer: project_edit', round: 1 })
+  const blocked = job('Pick ISBN edition 版本🙂')
   store.finish(blocked.id, 'needs_attention', {
     error: 'Worker needs a decision.',
-    result: { question },
+    result: { question: 'Should the validator accept ISBN-10 as well?' },
   })
+  const done = job('Normalize hyphens')
+  store.finish(done.id, 'done', {
+    summary: 'Hyphens normalized.',
+    result: { checks: [{ check: 'contract', status: 'passed' }] },
+  })
+  store.update(job(`${similar} imports`).id, { phase: 'checking' })
+  store.update(job(`${similar} exports`).id, { phase: 'delivering' })
 
-  // A request this conversation sent to another project, answered by that project's receiver.
+  // A discussion this conversation sent to another project, answered by its receiver.
   assert.ok(mail.heartbeat(peer, 'catalog-receiver', false))
   const request = mail.send(
     checkout,
@@ -135,13 +198,21 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 60000 }, asyn
   mail.finish(request, 'done', 'ISBN-13 strings, hyphens removed.')
 
   view = await ui.until(
-    'sidebar, outcome card and reply card',
+    'rail, outcome card and reply card',
     (v) =>
-      sideBySide(v) &&
+      beside(v) &&
       v.text.includes('Reply from catalog') &&
       v.text.includes('Decide: Should the validator') &&
-      sidebarCells(v).includes('Add ISBN parser'),
+      rail(v).includes('Add ISBN parser') &&
+      rail(v).includes('Done 1'),
   )
+
+  // The rail is the rightmost column: the chat starts at the left edge, the border faces it.
+  assert.ok(
+    view.lines.every((line) => visibleWidth(line) <= at.columns),
+    view.text,
+  )
+  assert.ok(chat(view).includes('Pi harness'), view.text)
 
   // Friendly inline cards replace raw guidance; the dispatcher still receives it.
   assert.ok(!view.text.includes('[pi-project-result]'), view.text)
@@ -150,94 +221,183 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 60000 }, asyn
   assert.ok(!view.text.includes(request.slice(0, 8)), 'No request ID on screen')
   await ui.until('dispatcher turns', () => seen.join('\n').includes('Use project_status'))
   await ui.until('outcome turn', () => seen.join('\n').includes('Background job outcome'))
-  assert.match(chatCells(view), /! j2 Pick ISBN edition/)
-  assert.match(sidebarCells(view), /Workers 2/)
-  assert.match(sidebarCells(view), /to catalog/)
-  t.diagnostic(`wide 120x36\n${view.text}`)
+  assert.match(chat(view), /! j2 Pick ISBN edition/)
+
+  // Current first with the decision ahead of active work; history folded with a count; the
+  // answered discussion is only a notification. Every state is whole and in plain words.
+  const text = rail(view)
+  assert.match(text, /Workers 4/)
+  assert.match(text, /▾ Current 4/)
+  assert.match(text, /! Needs your answer · j2/)
+  assert.match(text, /● Working · j1 Add ISBN parser/)
+  assert.match(text, /● Checking · j4 Refactor/)
+  assert.match(text, /● Delivering · j5 Refactor/)
+  assert.match(text, /▸ Done 1/)
+  assert.ok(!text.includes('Normalize hyphens'), 'Done history starts folded')
+  assert.ok(!text.includes('Ask catalog'), 'An answered discussion is not a worker')
+  assert.ok(text.indexOf('Needs your answer') < text.indexOf('Working · j1'), text)
+  assert.match(flat(text), /j2 Pick ISBN edition 版本🙂/, 'A short title wraps whole')
+  assert.ok(traceFree(text), text)
+  t.diagnostic(`wide 120x40\n${view.text}`)
+
+  // A click on a folded heading opens it without moving keyboard focus.
+  terminal.type('draft')
+  view = await ui.until('draft', (v) => chat(v).includes('draft'))
+  const heading = locateInRail(view, 'Done 1', at)
+  terminal.click(heading.x, heading.y)
+  view = await ui.until('done open', (v) => rail(v).includes('▾ Done 1'))
+  assert.match(flat(rail(view)), /✓ Done · checks passed · j3 Normalize hyphens/)
+  terminal.type(' text')
+  view = await ui.until('draft continues', (v) => chat(v).includes('draft text'))
 
   // Keyboard only, no modifiers: /sidebar focuses it, arrows select, Enter opens, Esc returns.
-  terminal.type('/sidebar')
-  terminal.key(enter)
-  view = await ui.until('sidebar focused', (v) => sidebarCells(v).includes('Esc editor'))
-  assert.match(sidebarCells(view), /›! j2 Pick ISBN edition/)
-  terminal.key(down)
-  view = await ui.until('selection moved', (v) => sidebarCells(v).includes('›● j1 Add ISBN'))
+  for (let index = 0; index < 'draft text'.length; index++) {
+    terminal.key('\x7f')
+  }
+
+  command('/sidebar')
+  view = await ui.until('rail focused', (v) => rail(v).includes('Esc editor'))
+  assert.match(rail(view), /›▾ Done 1/, 'Focus resumes on the heading last clicked')
+  terminal.key(up)
+  view = await ui.until('selection moved', (v) => rail(v).includes('›● Working · j1'))
+  const project = basename(checkout).slice(0, 12)
+  assert.ok(rail(view).includes(project), 'The selected row also says where it runs')
   terminal.key(enter)
   view = await ui.until('worker detail', (v) => v.text.includes('[× Close]'))
-  assert.match(view.text, /Write scope: src\/\*\*/)
-  view = await ui.until('worker activity', (v) =>
-    v.text.includes('No worker process is running now; the job is at checks.'),
-  )
+
+  // The pop-out sits left of the rail, fully on screen; the rail stays readable beside it.
+  let card = popout(view)
+  assert.ok(card.x >= 0 && card.x + card.width <= railStart(at), view.text)
+  assert.ok(beside(view), view.text)
+  assert.match(card.text, /Working · /)
+  assert.match(card.text, /What’s happening/)
+  assert.match(card.text, /Stage: working · round 1/)
+  assert.match(card.text, /▸ Details \(4\) · d show/)
+  assert.ok(!card.text.includes('Write scope'), 'Secondary facts wait until asked for')
+  assert.ok(traceFree(card.text), card.text)
+  terminal.key('d')
+  view = await ui.until('details shown', (v) => v.text.includes('Write scope: src/**'))
+  card = popout(view)
+  assert.match(card.text, /Open \/workers to inspect the worker conversation\./)
+  assert.ok(traceFree(card.text), card.text)
   t.diagnostic(`worker detail\n${view.text}`)
   terminal.key(escape)
-  view = await ui.until('back in sidebar', (v) => !v.text.includes('[× Close]'))
-  assert.match(sidebarCells(view), /Esc editor/)
+  view = await ui.until('back in rail', (v) => !v.text.includes('[× Close]'))
+  assert.match(rail(view), /Esc editor/)
+
+  // Notifications: exclusive groups, and the badge counts Needs you plus Unread once each.
   terminal.key('\t')
-  view = await ui.until('tab key', (v) => sidebarCells(v).includes('Reply from catalog'))
+  view = await ui.until('notifications', (v) => rail(v).includes('Reply from catalog'))
+  const needs = board.notices().filter((notice) => notice.action).length
+  const unread = board.notices().filter((notice) => notice.unread && !notice.action).length
+  assert.ok(needs > 0 && unread > 0)
+  assert.equal(board.badge(), needs + unread)
+  assert.match(rail(view), new RegExp(`Notifications ${needs + unread}`))
+  assert.match(rail(view), new RegExp(`▾ Needs you ${needs}`))
+  assert.match(rail(view), new RegExp(`▾ Unread ${unread}`))
   terminal.key(escape)
-  view = await ui.until('editor focus', (v) => sidebarCells(v).includes('/sidebar to use'))
-  terminal.type('/sidebar')
-  terminal.key(enter)
-  await ui.until('focused again', (v) => sidebarCells(v).includes('Esc editor'))
+  view = await ui.until('editor focus', (v) => rail(v).includes('/sidebar to use'))
+  command('/sidebar')
+  await ui.until('focused again', (v) => rail(v).includes('Esc editor'))
   terminal.type('h')
-  view = await ui.until('typing returns to editor', (v) => sidebarCells(v).includes('/sidebar to'))
-  assert.match(chatCells(view), /^h\s*$/m)
+  view = await ui.until('typing returns to editor', (v) => rail(v).includes('/sidebar to'))
+  assert.match(chat(view), /^h\s*$/m)
   terminal.key('\x7f')
 
   // The /workers panel entry point opens the Workers tab; /sidebar hide and show toggle it.
-  terminal.type('/workers panel')
-  terminal.key(enter)
-  view = await ui.until('workers tab', (v) => sidebarCells(v).includes('Add ISBN parser'))
+  command('/workers panel')
+  view = await ui.until('workers tab', (v) => rail(v).includes('Add ISBN parser'))
   terminal.key(escape)
-  terminal.type('/sidebar hide')
-  terminal.key(enter)
-  view = await ui.until('hidden', (v) => !sideBySide(v) && !v.text.includes('click or /sidebar'))
-  terminal.type('/sidebar show')
-  terminal.key(enter)
-  view = await ui.until('shown', sideBySide)
+  command('/sidebar hide')
+  view = await ui.until('hidden', (v) => !beside(v) && !v.text.includes('click or /sidebar'))
+  command('/sidebar show')
+  view = await ui.until('shown', beside)
 
-  // A draft survives clicks on the sidebar; clicks never move keyboard focus.
+  // Clicking a notification opens its detail and marks it read; Esc closes it, the draft stays.
   terminal.type('draft text')
-  view = await ui.until('draft', (v) => chatCells(v).includes('draft text'))
-  const tab = locate(view, 'Notifications')
+  view = await ui.until('draft', (v) => chat(v).includes('draft text'))
+  const tab = locateInRail(view, 'Notifications', at)
   terminal.click(tab.x + 1, tab.y)
-  view = await ui.until('notifications tab', (v) => sidebarCells(v).includes('Reply from catalog'))
-  terminal.type('!')
-  view = await ui.until('typing continues', (v) => chatCells(v).includes('draft text!'))
-
-  // Clicking a notification opens its detail; Esc closes it and the draft continues.
-  const unread = board.unread()
-  const row = locate(view, 'Reply from catalog')
-  assert.ok(row.x < 33, 'The row clicked is in the sidebar')
+  view = await ui.until('notifications tab', (v) => rail(v).includes('Reply from catalog'))
+  const before = board.unread()
+  const row = locateInRail(view, 'Reply from catalog', at)
   terminal.click(row.x, row.y)
   view = await ui.until('detail pop-out', (v) => v.text.includes('[× Close]'))
   assert.match(view.text, /Reply: ISBN-13 strings, hyphens removed\./)
-  assert.match(view.text, /Destination receiver: live/)
-  t.diagnostic(`notification detail\n${view.text}`)
-  assert.equal(board.unread(), unread - 1)
+  assert.equal(board.unread(), before - 1)
   terminal.key(escape)
   view = await ui.until('detail closed', (v) => !v.text.includes('[× Close]'))
-  terminal.type(' more')
-  view = await ui.until('draft intact', (v) => chatCells(v).includes('draft text! more'))
+  terminal.type('!')
+  view = await ui.until('draft intact', (v) => chat(v).includes('draft text!'))
 
-  // Narrow: the chat takes the full width; one indicator line opens a drawer over it.
-  terminal.setSize(80, 30)
-  view = await ui.until('narrow', (v) => v.text.includes('click or /sidebar') && !sideBySide(v))
-  assert.match(view.text, /draft text! more/)
-  t.diagnostic(`narrow 80x30\n${view.text}`)
+  // The exact boundary. Showing needs 80 chat columns; once shown the rail stays until six
+  // columns narrower, and once hidden it waits for the full width again. Resizing reads nothing.
+  const threshold = chatColumns + sidebarColumns
+  const read = board.unread()
+  size(threshold - 6)
+  view = await ui.until('hysteresis keeps it', (v) => beside(v) && v.text.includes('draft text!'))
+  size(threshold - 7)
+  view = await ui.until('narrow', (v) => v.text.includes('click or /sidebar') && !beside(v))
+  size(threshold - 1)
+  view = await ui.until('still narrow', (v) => v.text.includes('click or /sidebar'))
+  assert.ok(!beside(view), view.text)
+  size(threshold - 7)
+  view = await ui.until('narrow again', (v) => v.text.includes('click or /sidebar'))
+  assert.equal(board.unread(), read, 'Resizing marks nothing read')
+
+  // Narrow: one line opens a drawer at the right edge over the chat; Esc returns to the draft.
   const indicator = locate(view, 'click or /sidebar')
   terminal.click(indicator.x, indicator.y)
-  view = await ui.until(
-    'drawer',
-    (v) => v.text.includes('Esc editor') && v.lines[0]!.includes('Workers'),
-  )
-  t.diagnostic(`narrow drawer\n${view.text}`)
+  view = await ui.until('drawer', (v) => v.text.includes('Esc editor'))
+  const drawer = { columns: at.columns, rail: sidebarColumns + 4 }
+  assert.equal(sliceByColumn(view.lines[0]!, railStart(drawer), 1, true), border, view.text)
+  assert.match(railText(view, drawer), /▾ Needs you 1/, 'The drawer keeps the tab last used')
+  assert.match(railText(view, drawer), /▸ Read 1/)
+  t.diagnostic(`narrow drawer ${at.columns}\n${view.text}`)
   terminal.key(escape)
-  view = await ui.until('drawer closed', (v) => !v.lines[0]!.includes('Workers'))
+  view = await ui.until('drawer closed', (v) => !v.text.includes('Esc editor'))
   terminal.type('?')
-  view = await ui.until('draft after drawer', (v) => v.text.includes('draft text! more?'))
+  view = await ui.until('draft after drawer', (v) => v.text.includes('draft text!?'))
+  size(threshold)
+  view = await ui.until('wide at the threshold', beside)
 
-  // Wide again: the sidebar returns beside the chat.
-  terminal.setSize(120, 36)
-  view = await ui.until('wide again', sideBySide)
+  // Wide again at a new width: clicks land on rows drawn in the moved column, and the fold
+  // opened earlier is still open.
+  size(132)
+  view = await ui.until('wide again', beside)
+  const workers = locateInRail(view, 'Workers', at)
+  terminal.click(workers.x + 1, workers.y)
+  view = await ui.until('workers after resize', (v) => rail(v).includes('▾ Done 1'))
+  const similarRow = locateInRail(view, 'j4 Refactor', at)
+  terminal.click(similarRow.x, similarRow.y)
+  view = await ui.until('detail after resize', (v) => v.text.includes('[× Close]'))
+  card = popout(view)
+  assert.match(words(card.text), new RegExp(`j4 ${similar} imports`))
+  assert.match(card.text, /Checking/)
+  assert.ok(traceFree(card.text), card.text)
+  terminal.key(escape)
+  view = await ui.until('detail closed after resize', (v) => !v.text.includes('[× Close]'))
+
+  // Explicit width controls need an empty editor: wider moves the border, clicks follow it and
+  // reset restores it. The draft is retyped after.
+  for (let index = 0; index < 'draft text!?'.length; index++) {
+    terminal.key('\x7f')
+  }
+
+  await ui.until('editor empty', (v) => !chat(v).includes('draft text'))
+  command('/sidebar wider')
+  at.rail = sidebarColumns + railLimits.step
+  view = await ui.until('wider', beside)
+  const wider = locateInRail(view, 'j5 Refactor', at)
+  terminal.click(wider.x, wider.y)
+  view = await ui.until('detail in wider rail', (v) => v.text.includes('[× Close]'))
+  card = popout(view)
+  assert.match(words(card.text), new RegExp(`j5 ${similar} exports`))
+  terminal.key(escape)
+  await ui.until('closed in wider rail', (v) => !v.text.includes('[× Close]'))
+  command('/sidebar reset')
+  at.rail = sidebarColumns
+  view = await ui.until('reset', beside)
+  terminal.type('kept')
+  await ui.until('draft after width change', (v) => chat(v).includes('kept'))
 })

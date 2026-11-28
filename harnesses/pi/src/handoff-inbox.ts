@@ -9,6 +9,7 @@ import { jobLabel, readJobRecords } from './job-store.ts'
 import { launchJob, type Launcher } from './job-runner.ts'
 import { jobStore } from './job-tools.ts'
 import type { SidebarEntry, SidebarModel, Tone } from './sidebar-model.ts'
+import { stageWords } from './sidebar-notices.ts'
 
 const pageSize = 12
 const sidebarRows = 4
@@ -41,6 +42,10 @@ function recentTopic(ctx: ExtensionContext) {
 
 type View = ReturnType<IncomingConversation['project']>
 
+function capital(text: string) {
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+
 /** Plain words for one followed request: what is happening and whether the user must act. */
 function progress(view: View): [string, Tone] {
   if (view.question) {
@@ -54,10 +59,10 @@ function progress(view: View): [string, Tone] {
     handling: ['Being handled', 'working'],
     job: ['Running', 'working'],
     waiting: ['Waiting on a decision', 'attention'],
-    running: [`Running${view.progress ? ` · ${view.progress}` : ''}`, 'working'],
+    running: [capital(stageWords(view.progress)), 'working'],
     needs_attention: ['Needs attention', 'attention'],
     done: ['Done', 'done'],
-    failed: ['Could not finish', 'attention'],
+    failed: ['Could not finish', 'failed'],
     cancelled: ['Stopped', 'stopped'],
     closed: ['Closed', 'stopped'],
   }
@@ -223,7 +228,27 @@ export class IncomingConversation {
       state,
       tone,
       ...(view.question && { action: `Answer with /incoming: ${view.question}` }),
-      detail: this.detail(view).split('\n'),
+
+      // The same recorded facts /incoming shows, split into what happened and secondary facts.
+      detail: [
+        view.reason,
+        view.state === 'running' &&
+          `Stage: ${stageWords(view.progress)}${view.round ? ` · round ${view.round}` : ''}`,
+        view.result,
+        view.blocker && `Blocked: ${view.blocker}`,
+        view.delivery,
+      ].filter((text): text is string => typeof text === 'string' && text.length > 0),
+      checks: (view.checks ?? []).map((text) => {
+        const split = text.lastIndexOf(': ')
+        return { name: text.slice(0, split), status: text.slice(split + 2) }
+      }),
+      meta: [
+        `Recorded status: ${view.state}`,
+        line(view.execution, 200),
+        view.retainedCommit && `Retained work (not delivered): ${view.retainedCommit}`,
+        view.commit && `Local result: ${view.commit}`,
+        view.publication,
+      ].filter((text): text is string => typeof text === 'string' && text.length > 0),
 
       // Stable across refreshes: an unchanged row must not redraw the terminal every tick.
       at: 0,
@@ -235,7 +260,8 @@ export class IncomingConversation {
       view.reason,
       `Recorded status: ${view.state}`,
       line(view.execution, 200),
-      view.progress,
+      view.state === 'running' &&
+        `Stage: ${stageWords(view.progress)}${view.round ? ` · round ${view.round}` : ''}`,
       view.checks?.length
         ? `Last recorded checks: ${view.checks.join(', ')}`
         : 'Checks: no receipt yet',

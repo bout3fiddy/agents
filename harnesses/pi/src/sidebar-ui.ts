@@ -10,16 +10,100 @@ import {
   type TuiMouseEventResult,
 } from '@earendil-works/pi-tui'
 import { invariant } from './invariant.ts'
-import type { Notice, SidebarEntry, SidebarModel } from './sidebar-model.ts'
-import { glyphs } from './sidebar-notices.ts'
+import {
+  noticeGroup,
+  workerGroup,
+  type Notice,
+  type NoticeGroup,
+  type SidebarEntry,
+  type SidebarModel,
+  type WorkerGroup,
+} from './sidebar-model.ts'
+import { checkLine, glyphs, toneColor } from './sidebar-notices.ts'
 
-/** Columns the side-by-side sidebar takes, and the terminal width that leaves the chat enough. */
+/** The rail's default width, the widths /sidebar wider and narrower step through, and the chat. */
 export const sidebarColumns = 34
-export const wideColumns = 100
+export const railLimits = { min: 26, max: 58, step: 8 }
+export const chatColumns = 80
+
+/** Columns a shown rail tolerates below its threshold, so a resize near it does not flap. */
+const hysteresis = 6
+
+/**
+ * Whether the rail fits right of the chat. Showing it needs room for 80 chat cells; once
+ * shown it stays until the terminal is a few columns narrower than that.
+ */
+export function railFits(columns: number, rail: number, shown: boolean): boolean {
+  invariant(rail >= railLimits.min && rail <= railLimits.max, 'The rail width is clamped')
+  const show = chatColumns + rail
+  return columns >= (shown ? show - hysteresis : show)
+}
 
 export type SidebarTab = 'workers' | 'notifications'
+type Color = Parameters<Theme['fg']>[0]
+export type GroupId = WorkerGroup | NoticeGroup
 
-type Hit = { row: number; tab?: SidebarTab; key?: string; from?: number; to?: number }
+/** Rows a group shows before an accessible "+N more" row. */
+export const groupRows = 6
+
+const groups: Record<SidebarTab, [GroupId, string][]> = {
+  workers: [
+    ['current', 'Current'],
+    ['failed', 'Failed'],
+    ['done', 'Done'],
+    ['cancelled', 'Cancelled'],
+  ],
+  notifications: [
+    ['needs', 'Needs you'],
+    ['unread', 'Unread'],
+    ['read', 'Read'],
+  ],
+}
+
+const headingColor: Record<GroupId, Color> = {
+  current: 'accent',
+  failed: 'error',
+  done: 'text',
+  cancelled: 'text',
+  needs: 'warning',
+  unread: 'accent',
+  read: 'text',
+}
+
+/**
+ * Which groups are open and which show every row. Shared by the rail and its drawer, so a
+ * fold survives resizes, the drawer and refreshes. Settled history starts folded.
+ */
+export class SidebarFolds {
+  readonly open: Record<GroupId, boolean> = {
+    current: true,
+    failed: true,
+    done: false,
+    cancelled: false,
+    needs: true,
+    unread: true,
+    read: false,
+  }
+  readonly full = new Set<GroupId>()
+  revision = 0
+
+  toggle(group: GroupId) {
+    this.open[group] = !this.open[group]
+    this.revision++
+  }
+
+  expand(group: GroupId) {
+    this.full.add(group)
+    this.revision++
+  }
+}
+
+type Item =
+  | { kind: 'group'; key: string; group: GroupId; label: string; count: number }
+  | { kind: 'entry'; key: string; entry: SidebarEntry | Notice }
+  | { kind: 'more'; key: string; group: GroupId; hidden: number }
+
+type Line = { text: string; item: number }
 
 type Actions = {
   open(key: string): void
@@ -30,21 +114,45 @@ type Actions = {
 
 const handled: TuiMouseEventResult = { handled: true, render: true }
 
+/** Cells before sidebar content: the border facing the chat and one space. */
+const leftEdge = 2
+
+/** Cells before a row's text: the selection mark, the state glyph and a space. */
+const rowIndent = 3
+
 function pad(line: string, width: number) {
   const clipped = truncateToWidth(line, Math.max(0, width))
   return clipped + ' '.repeat(Math.max(0, width - visibleWidth(clipped)))
 }
 
 /**
- * The Workers and Notifications sidebar. It never takes focus on its own: clicks act without
+ * Word-wrapped text in at most `limit` lines. Only text past the last line is elided, so a
+ * short state and the start of every title stay whole.
+ */
+function wrapped(text: string, width: number, limit: number) {
+  const lines = wrapTextWithAnsi(text, Math.max(4, width))
+
+  if (lines.length <= limit) {
+    return lines
+  }
+
+  const rest = truncateToWidth(lines.slice(limit - 1).join(' '), Math.max(4, width))
+  return [...lines.slice(0, limit - 1), rest]
+}
+
+/**
+ * The Workers and Notifications rail. It never takes focus on its own: clicks act without
  * moving keyboard focus, and only /sidebar focuses it. Esc or any key it does not use returns
  * focus to the editor, so a draft is never interrupted.
  */
 export class SidebarView implements Component, Focusable {
   focused = false
   tab: SidebarTab = 'workers'
-  private readonly selected: Record<SidebarTab, number> = { workers: 0, notifications: 0 }
-  private hits: Hit[] = []
+  private readonly selected: Record<SidebarTab, string | undefined> = {
+    workers: undefined,
+    notifications: undefined,
+  }
+  private hits: { row: number; tab?: SidebarTab; item?: Item; from?: number; to?: number }[] = []
   private cache?: { key: string; lines: string[] }
 
   constructor(
@@ -52,19 +160,64 @@ export class SidebarView implements Component, Focusable {
     private readonly theme: Theme,
     private readonly rows: () => number,
     private readonly actions: Actions,
+    readonly folds: SidebarFolds = new SidebarFolds(),
   ) {}
 
   invalidate() {
     this.cache = undefined
   }
 
-  private entries(): (SidebarEntry | Notice)[] {
-    return this.tab === 'workers' ? this.model.workers() : this.model.notices()
+  /** Every row the current tab lists, grouped, with folded and bounded groups collapsed. */
+  items(): Item[] {
+    const entries: (SidebarEntry | Notice)[] =
+      this.tab === 'workers' ? this.model.workers() : this.model.notices()
+    const of = (entry: SidebarEntry | Notice): GroupId =>
+      this.tab === 'workers' ? workerGroup(entry) : noticeGroup(entry as Notice)
+    const items: Item[] = []
+
+    for (const [group, label] of groups[this.tab]) {
+      const members = entries.filter((entry) => of(entry) === group)
+
+      if (!members.length) {
+        continue
+      }
+
+      items.push({ kind: 'group', key: `group:${group}`, group, label, count: members.length })
+
+      if (!this.folds.open[group]) {
+        continue
+      }
+
+      const shown = this.folds.full.has(group) ? members : members.slice(0, groupRows)
+      items.push(...shown.map((entry): Item => ({ kind: 'entry', key: entry.key, entry })))
+
+      if (shown.length < members.length) {
+        const hidden = members.length - shown.length
+        items.push({ kind: 'more', key: `more:${group}`, group, hidden })
+      }
+    }
+
+    invariant(
+      items.filter((item) => item.kind === 'entry').length <= entries.length,
+      'Every entry appears in at most one group',
+    )
+    return items
+  }
+
+  private index(items: Item[]) {
+    const at = items.findIndex((item) => item.key === this.selected[this.tab])
+    return at >= 0
+      ? at
+      : Math.max(
+          0,
+          items.findIndex((item) => item.kind === 'entry'),
+        )
   }
 
   selectedKey(): string | undefined {
-    const entries = this.entries()
-    return entries[Math.min(this.selected[this.tab], entries.length - 1)]?.key
+    const items = this.items()
+    const item = items[this.index(items)]
+    return item?.kind === 'entry' ? item.key : undefined
   }
 
   switchTo(tab: SidebarTab) {
@@ -73,16 +226,24 @@ export class SidebarView implements Component, Focusable {
   }
 
   private move(delta: number) {
-    const count = this.entries().length
-    this.selected[this.tab] = Math.max(0, Math.min(count - 1, this.selected[this.tab] + delta))
+    const items = this.items()
+
+    if (items.length) {
+      const next = Math.max(0, Math.min(items.length - 1, this.index(items) + delta))
+      this.selected[this.tab] = items[next]!.key
+    }
+
     this.cache = undefined
   }
 
-  private openSelected() {
-    const key = this.selectedKey()
-
-    if (key) {
-      this.actions.open(key)
+  /** A heading folds or unfolds, "+N more" shows the rest, an entry opens its pop-out. */
+  private activate(item: Item | undefined) {
+    if (item?.kind === 'group') {
+      this.folds.toggle(item.group)
+    } else if (item?.kind === 'more') {
+      this.folds.expand(item.group)
+    } else if (item) {
+      this.actions.open(item.key)
     }
   }
 
@@ -95,8 +256,9 @@ export class SidebarView implements Component, Focusable {
       this.move(1)
     } else if (matchesKey(data, 'tab') || matchesKey(data, 'left') || matchesKey(data, 'right')) {
       this.switchTo(this.tab === 'workers' ? 'notifications' : 'workers')
-    } else if (matchesKey(data, 'enter')) {
-      this.openSelected()
+    } else if (matchesKey(data, 'enter') || data === ' ') {
+      const items = this.items()
+      this.activate(items[this.index(items)])
     } else if (data === 'a' && this.tab === 'notifications') {
       this.model.markAllRead()
     } else {
@@ -131,13 +293,9 @@ export class SidebarView implements Component, Focusable {
 
     if (hit?.tab) {
       this.switchTo(hit.tab)
-    } else if (hit?.key) {
-      const entries = this.entries()
-      this.selected[this.tab] = Math.max(
-        0,
-        entries.findIndex((entry) => entry.key === hit.key),
-      )
-      this.actions.open(hit.key)
+    } else if (hit?.item) {
+      this.selected[this.tab] = hit.item.key
+      this.activate(hit.item)
     }
 
     this.cache = undefined
@@ -148,6 +306,7 @@ export class SidebarView implements Component, Focusable {
     const height = Math.max(6, this.rows())
     const key = [
       this.model.revision,
+      this.folds.revision,
       width,
       height,
       this.focused,
@@ -162,18 +321,18 @@ export class SidebarView implements Component, Focusable {
     }
 
     this.hits = []
-    const inner = Math.max(4, width - 2)
-    const body = [this.renderTabs(inner), this.theme.fg('dim', '─'.repeat(inner))]
+    const inner = Math.max(4, width - leftEdge)
+    const body = [this.renderTabs(inner), this.theme.fg('borderMuted', '─'.repeat(inner))]
     const footer = this.renderFooter(inner)
-    body.push(...this.renderEntries(inner, height - body.length - footer.length, body.length))
+    body.push(...this.renderItems(inner, height - body.length - footer.length, body.length))
 
     while (body.length < height - footer.length) {
       body.push('')
     }
 
-    const lines = [...body, ...footer].map(
-      (line) => ' ' + pad(line, inner) + this.theme.fg('borderMuted', '│'),
-    )
+    // The rail sits right of the chat, so its border faces the chat; focus brightens it.
+    const edge = this.theme.fg(this.focused ? 'borderAccent' : 'borderMuted', '│')
+    const lines = [...body, ...footer].map((line) => edge + ' ' + pad(line, inner))
     invariant(lines.length === height, 'The sidebar fills its column exactly')
     this.cache = { key, lines }
     return lines
@@ -182,16 +341,16 @@ export class SidebarView implements Component, Focusable {
   private renderTabs(width: number) {
     const tabs: [SidebarTab, string, number][] = [
       ['workers', 'Workers', this.model.active()],
-      ['notifications', 'Notifications', this.model.unread()],
+      ['notifications', 'Notifications', this.model.badge()],
     ]
-    let column = 1
+    let column = leftEdge
     let line = ''
 
     for (const [tab, label, count] of tabs) {
       const text = ` ${label}${count ? ` ${count}` : ''} `
       const active = tab === this.tab
       this.hits.push({ row: 0, tab, from: column, to: column + visibleWidth(text) })
-      line += active ? this.theme.inverse(this.theme.bold(text)) : this.theme.fg('muted', text)
+      line += active ? this.theme.inverse(this.theme.bold(text)) : this.theme.fg('text', text)
       line += ' '
       column += visibleWidth(text) + 1
     }
@@ -199,71 +358,124 @@ export class SidebarView implements Component, Focusable {
     return truncateToWidth(line, width)
   }
 
-  private renderEntries(width: number, space: number, top: number): string[] {
-    const entries = this.entries()
+  private renderItems(width: number, space: number, top: number): string[] {
+    const items = this.items()
 
-    if (!entries.length) {
+    if (!items.length) {
       const empty =
         this.tab === 'workers'
           ? ['No background work yet.', 'Jobs and project requests appear here as they run.']
           : ['Nothing new.', 'Job outcomes, replies and decisions appear here.']
-      return empty.flatMap((line) => wrapTextWithAnsi(this.theme.fg('dim', line), width))
+      return empty.flatMap((line) => wrapTextWithAnsi(this.theme.fg('muted', line), width))
     }
 
-    const capacity = Math.max(1, Math.floor((space - 1) / 2))
-    const selected = Math.min(this.selected[this.tab], entries.length - 1)
-    const start = Math.max(0, Math.min(selected - capacity + 1, entries.length - capacity))
-    const lines: string[] = []
+    const selected = this.index(items)
+    const lines: Line[] = items.flatMap((item, index) =>
+      this.renderItem(item, index === selected && this.focused, width).map((text) => ({
+        text,
+        item: index,
+      })),
+    )
 
-    for (const [offset, entry] of entries.slice(start, start + capacity).entries()) {
-      const chosen = start + offset === selected && this.focused
-      const unread = 'unread' in entry && entry.unread ? '• ' : ''
-      const mark = chosen ? '›' : ' '
-      const title = `${mark}${glyphs[entry.tone]} ${unread}${entry.title}`
-      const tone = entry.tone === 'attention' ? 'warning' : chosen ? 'accent' : 'text'
-      this.hits.push({ row: top + lines.length, key: entry.key })
-      lines.push(this.theme.fg(tone, chosen ? this.theme.bold(title) : title))
-      this.hits.push({ row: top + lines.length, key: entry.key })
-      const second = entry.action
-        ? `Action needed · ${entry.project}`
-        : `${entry.project} · ${entry.state}`
-      lines.push(this.theme.fg(entry.action ? 'warning' : 'muted', `   ${second}`))
+    // Keep the selected item's lines in view; a last line says when more rows are below.
+    const first = lines.findIndex((line) => line.item === selected)
+    const last = lines.findLastIndex((line) => line.item === selected)
+    const room = lines.length > space ? Math.max(1, space - 1) : space
+    const start = Math.max(0, Math.min(first, last - room + 1, lines.length - room))
+    const visible = lines.slice(start, start + room)
+    visible.forEach((line, offset) => this.hits.push({ row: top + offset, item: items[line.item] }))
+    const below = lines.length - start - visible.length
+    const more = below > 0 ? [this.theme.fg('muted', `   ↓ ${below} more line(s)`)] : []
+    return [...visible.map((line) => line.text), ...more]
+  }
+
+  private renderItem(item: Item, chosen: boolean, width: number): string[] {
+    const mark = chosen ? '›' : ' '
+
+    if (item.kind === 'group') {
+      const fold = this.folds.open[item.group] ? '▾' : '▸'
+      const text = `${mark}${fold} ${item.label} ${item.count}`
+      return [this.theme.fg(headingColor[item.group], this.theme.bold(text))]
     }
 
-    const hidden = entries.length - start - capacity
-
-    if (hidden > 0) {
-      lines.push(this.theme.fg('dim', `   +${hidden} more · ↓`))
+    if (item.kind === 'more') {
+      return [this.theme.fg('text', `${mark}  +${item.hidden} more · show all`)]
     }
 
-    return lines
+    return this.tab === 'workers'
+      ? this.workerRow(item.entry, mark, chosen, width)
+      : this.noticeRow(item.entry as Notice, mark, chosen, width)
+  }
+
+  /** The state first and always whole, then the title, wrapping at words to a second line. */
+  private workerRow(entry: SidebarEntry, mark: string, chosen: boolean, width: number) {
+    const room = width - rowIndent
+    const stateLines = wrapTextWithAnsi(entry.state, Math.max(4, room)).length
+    const title = chosen ? this.theme.bold(entry.title) : entry.title
+    const text =
+      this.theme.fg(toneColor(entry), entry.state) +
+      this.theme.fg('muted', ' · ') +
+      this.theme.fg('text', title)
+    const lines = wrapped(text, room, stateLines + 1)
+    const glyph = this.theme.fg(toneColor(entry), glyphs[entry.tone])
+    const rows = lines.map(
+      (line, index) => (index ? ' '.repeat(rowIndent) : `${mark}${glyph} `) + line,
+    )
+
+    if (chosen) {
+      const where = entry.action ? `Needs you · ${entry.project}` : entry.project
+      rows.push(
+        this.theme.fg(entry.action ? 'warning' : 'muted', truncateToWidth(`   ${where}`, width)),
+      )
+    }
+
+    return rows
+  }
+
+  private noticeRow(entry: Notice, mark: string, chosen: boolean, width: number) {
+    const room = width - rowIndent
+    const unread = entry.unread ? '• ' : ''
+    const title = entry.unread || chosen ? this.theme.bold(`${unread}${entry.title}`) : entry.title
+    const glyph = this.theme.fg(toneColor(entry), glyphs[entry.tone])
+    const rows = wrapped(this.theme.fg('text', title), room, 2).map(
+      (line, index) => (index ? ' '.repeat(rowIndent) : `${mark}${glyph} `) + line,
+    )
+    const second = entry.action
+      ? `Needs you · ${entry.project}`
+      : `${entry.project} · ${entry.state}`
+    const color = entry.action ? 'warning' : 'muted'
+    rows.push(this.theme.fg(color, truncateToWidth(' '.repeat(rowIndent) + second, width)))
+    return rows
   }
 
   private renderFooter(width: number) {
     const readAll = this.tab === 'notifications' && this.model.unread() ? ' · a read all' : ''
     const help = this.focused
-      ? ['↑↓ select · Enter open', `Tab switch · Esc editor${readAll}`]
-      : ['Click a tab or a row', '/sidebar to use the keyboard']
+      ? ['↑↓ select · Enter open or fold', `Tab switch · Esc editor${readAll}`]
+      : ['Click a row or a heading', '/sidebar to use the keyboard']
     return [
-      this.theme.fg('dim', '─'.repeat(width)),
-      ...help.map((line) => this.theme.fg('dim', line)),
+      this.theme.fg('borderMuted', '─'.repeat(width)),
+      ...help.map((line) => this.theme.fg('muted', line)),
     ]
   }
 }
 
 /**
  * The pop-out for one worker or notice. It reads the entry live from the model, so progress
- * keeps updating while it is open. Esc, Enter or q closes it and focus returns where it was.
+ * keeps updating while it is open. It shows the full title, what is happening or came of it,
+ * the checks and what is needed from you; secondary facts appear on demand. It never shows
+ * worker traces: /workers is the deliberate place for those. Esc, Enter or q closes it.
  */
 export class DetailView implements Component, Focusable {
   focused = false
+  showMeta = false
   private offset = 0
   private bodyLength = 0
+  private metaRow = -1
 
   constructor(
     private readonly model: SidebarModel,
     readonly key: string,
-    private readonly extra: () => string[],
     private readonly theme: Theme,
     private readonly rows: () => number,
     private readonly close: () => void,
@@ -274,6 +486,8 @@ export class DetailView implements Component, Focusable {
   handleInput(data: string) {
     if (matchesKey(data, 'escape') || matchesKey(data, 'enter') || data === 'q') {
       this.close()
+    } else if (data === 'd') {
+      this.showMeta = !this.showMeta
     } else if (matchesKey(data, 'up') || data === 'k') {
       this.offset = Math.max(0, this.offset - 1)
     } else if (matchesKey(data, 'down') || data === 'j') {
@@ -295,41 +509,91 @@ export class DetailView implements Component, Focusable {
       return { handled: true, render: false }
     }
 
-    if (event.type === 'click' && event.y === 0 && event.x >= event.width - 10) {
+    if (event.type === 'click' && event.y === 1 && event.x >= event.width - 12) {
       this.close()
+    } else if (event.type === 'click' && event.y === this.metaRow) {
+      this.showMeta = !this.showMeta
     }
 
     return { handled: true, render: event.type === 'click' }
   }
 
+  /** The sections, each a bold heading over readable lines. Empty sections are left out. */
+  private sections(entry: SidebarEntry, width: number) {
+    const lines: { text: string; meta?: true }[] = []
+    const add = (text: string, color: Color) => {
+      for (const line of wrapTextWithAnsi(text, Math.max(4, width - 2))) {
+        lines.push({ text: '  ' + this.theme.fg(color, line) })
+      }
+    }
+    const heading = (text: string, color: Color) => {
+      lines.push({ text: '' }, { text: this.theme.fg(color, this.theme.bold(text)) })
+    }
+
+    if (entry.action) {
+      heading('Needs you', 'warning')
+      add(entry.action, 'text')
+    }
+
+    if (entry.detail.length) {
+      const settled = entry.tone === 'done' || entry.tone === 'stopped' || entry.tone === 'failed'
+      heading(settled ? 'Outcome' : 'What’s happening', 'accent')
+      entry.detail.forEach((line) => add(line, 'text'))
+    }
+
+    if (entry.checks?.length) {
+      heading('Checks', 'text')
+      entry.checks.forEach((c) => add(checkLine(c), c.status === 'passed' ? 'success' : 'error'))
+    }
+
+    if (entry.meta?.length) {
+      lines.push({ text: '' })
+      const fold = this.showMeta
+        ? '▾ Details · d hide'
+        : `▸ Details (${entry.meta.length}) · d show`
+      lines.push({ text: this.theme.fg('text', this.theme.bold(fold)), meta: true })
+
+      if (this.showMeta) {
+        entry.meta.forEach((line) => add(line, 'muted'))
+      }
+    }
+
+    return lines.slice(lines[0]?.text === '' ? 1 : 0)
+  }
+
   render(width: number): string[] {
     const entry = this.model.find(this.key)
     const inner = Math.max(10, width - 4)
-    const edge = (text: string) => this.theme.fg('borderMuted', text)
+    const edge = (text: string) => this.theme.fg('borderAccent', text)
     const close = '[× Close]'
     const heading = entry ? `${glyphs[entry.tone]} ${entry.title}` : 'No longer listed'
+    const titles = wrapTextWithAnsi(this.theme.bold(heading), inner - visibleWidth(close) - 1)
+    const state = entry
+      ? this.theme.fg(toneColor(entry), this.theme.bold(entry.state)) +
+        this.theme.fg('muted', ` · ${entry.project}`)
+      : this.theme.fg('muted', 'This item has gone.')
     const header = [
-      pad(this.theme.bold(heading), inner - visibleWidth(close) - 1) + ' ' + close,
-      this.theme.fg('muted', entry ? `${entry.project} · ${entry.state}` : 'This item has gone.'),
+      pad(titles[0] ?? '', inner - visibleWidth(close) - 1) + ' ' + close,
+      ...titles.slice(1),
+      ...wrapTextWithAnsi(state, inner),
     ]
-    const body = [
-      ...(entry?.action ? [this.theme.fg('warning', `Action needed: ${entry.action}`), ''] : []),
-      ...(entry?.detail ?? []),
-      ...this.extra(),
-    ].flatMap((line) => (line ? wrapTextWithAnsi(line, inner) : ['']))
+    const body = entry ? this.sections(entry, inner) : []
     this.bodyLength = body.length
     const space = Math.max(3, Math.min(this.rows() - 4, 40) - header.length - 2)
     this.offset = Math.min(this.offset, Math.max(0, body.length - space))
     const visible = body.slice(this.offset, this.offset + space)
+    const metaAt = visible.findIndex((line) => line.meta)
+    this.metaRow = metaAt >= 0 ? 1 + header.length + 1 + metaAt : -1
     const position =
       body.length > space
         ? `${this.offset + 1}–${this.offset + visible.length} of ${body.length} · ↑↓ scroll · `
         : ''
+    const keys = entry?.meta?.length ? 'd details · ' : ''
     const lines = [
       ...header,
-      this.theme.fg('dim', '─'.repeat(inner)),
-      ...visible,
-      this.theme.fg('dim', `${position}Esc close`),
+      this.theme.fg('borderMuted', '─'.repeat(inner)),
+      ...visible.map((line) => line.text),
+      this.theme.fg('muted', `${position}${keys}Esc close`),
     ]
     return [
       edge(`╭${'─'.repeat(width - 2)}╮`),
@@ -339,7 +603,7 @@ export class DetailView implements Component, Focusable {
   }
 }
 
-/** One line above the editor when the sidebar does not fit beside the chat. */
+/** One line above the editor when the rail does not fit beside the chat. */
 export class SidebarIndicator implements Component {
   constructor(
     private readonly model: SidebarModel,
@@ -356,15 +620,15 @@ export class SidebarIndicator implements Component {
     }
 
     const active = this.model.active()
-    const unread = this.model.unread()
+    const badge = this.model.badge()
     const attention = this.model.workers().some((entry) => entry.action)
     const parts = [
-      `Workers ${active ? `${active} active` : 'idle'}`,
-      `Notifications ${unread ? `${unread} new` : 'none new'}`,
+      `Workers ${active ? `${active} current` : 'idle'}`,
+      `Notifications ${badge ? `${badge} new` : 'none new'}`,
       ...(attention ? ['action needed'] : []),
     ]
-    const text = `◧ ${parts.join(' · ')} · click or /sidebar`
-    return [truncateToWidth(this.theme.fg(attention ? 'warning' : 'muted', text), width)]
+    const text = `◨ ${parts.join(' · ')} · click or /sidebar`
+    return [truncateToWidth(this.theme.fg(attention ? 'warning' : 'text', text), width)]
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {

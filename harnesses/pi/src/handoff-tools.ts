@@ -102,23 +102,24 @@ function outgoingEntry(request: Outgoing): SidebarEntry {
     job: [`Destination job ${request.job ?? ''} running`.replace('  ', ' '), 'working'],
     waiting: ['Destination needs a decision', 'attention'],
     done: ['Replied', 'done'],
-    failed: ['Could not finish', 'attention'],
-    interrupted: ['Interrupted · destination offline', 'attention'],
+    failed: ['Could not finish', 'failed'],
+    interrupted: ['Interrupted · destination offline', 'failed'],
   }
   const [state, tone] = words[request.state] ?? [request.state, 'unknown']
   const brief = plain(request.brief, 400)
   return {
     key: `outgoing:${request.id}`,
     project: `to ${request.destination}`,
-    title: `${request.intent === 'build' ? 'Build' : 'Ask'}: ${brief.slice(0, 120)}`,
+
+    // The destination names the row, so similar briefs to different projects stay distinct.
+    title: `${request.intent === 'build' ? 'Build' : 'Ask'} ${request.destination}: ${brief}`,
     state,
     tone,
     ...(request.state === 'waiting' && {
       action: `Answer in the ${request.destination} conversation`,
     }),
-    detail: [
-      `Request: ${brief}`,
-      request.reply ? `Reply: ${request.reply}` : 'No reply yet.',
+    detail: [`Request: ${brief}`, request.reply ? `Reply: ${request.reply}` : 'No reply yet.'],
+    meta: [
       `Destination receiver: ${request.receiver}`,
       request.job
         ? `Destination job: ${request.job} (its details stay private to ${request.destination})`
@@ -371,7 +372,11 @@ export function registerHandoffs(
   }
 
   function publishOutgoing(session: string, host: Receiver) {
-    board.setWorkers('outgoing', host.mail.outgoing(host.name, session).map(outgoingEntry))
+
+    // A discussion that was answered is only a reply: it lives in Notifications, not Workers.
+    const rows = host.mail.outgoing(host.name, session)
+    const work = rows.filter((row) => row.intent === 'build' || row.state !== 'done')
+    board.setWorkers('outgoing', work.map(outgoingEntry))
   }
 
   const detach = () => {
