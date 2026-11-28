@@ -185,27 +185,37 @@ Workers script their read-only inspections. See
 
 Consecutive host shell calls for the same pull request, check or host operation share an activity
 row. It shows the call count, running work, failures and confirmed outcomes. Click its title for the
-individual calls, then click a call for its original command and combined output. Pi’s expand-tools
-shortcut (Ctrl+O by default) opens raw details throughout the transcript. The same view is available
-when resuming a session. Routine host bookkeeping stays hidden. Other tools use a single activity
-row with failures visible. Click a row or use Ctrl+O for labeled arguments and results with indented
-JSON. Blockers still show the condition for resuming work.
+individual calls, then click a call for its original command and combined output. Routine host
+bookkeeping stays hidden. Other tools use a single activity row that ends in its status: `Running`,
+`Done`, a job's id and state, or `Failed` with a one-line reason below. A refused or failed file
+change says `Edit not applied` or `Write not applied`, never shows its attempted diff as applied,
+and names host routing's rule instead of quoting its guidance to the model. Blockers still show the
+condition for resuming work.
+
+Details are shown only when asked for. Pi’s expand-tools shortcut (Ctrl+O by default) or a click on
+a row opens commands, output, arguments, results with indented JSON and, for a refused edit, the
+whole reason and the proposed change labelled as not applied. The shortcut opens rows that had
+already settled folded. Rows that stream, run or settle while it is on, and every row rebuilt by a
+reload or resume, arrive folded, so raw output never flashes past and never returns by itself; a
+click opens one, and the shortcut pressed twice opens them all. The model and the session log always
+receive the complete results.
 
 Exercise the terminal view with `uv run --with pexpect --with pyte scripts/check-shell-terminal.py`.
 
 ## Conversation layout
 
-Transcript and composer text share one column, three cells from the chat's left edge: a one-cell
-margin, then a two-cell speaker gutter. A user turn shows `›` in its gutter, and the theme's user
-background runs under the gutter too. Assistant prose and tool rows keep an empty, neutral gutter.
-Wrapped rows hang under the text. The composer shows the same `›` on its first row and, at the
-default editor padding, wraps a draft at the same width as the sent turn. One blank row separates
-blocks when the speaker changes. Consecutive tool rows form a group with no blank rows, and clicking
-a row or pressing Ctrl+O still opens its details. Each block is drawn by Pi's own renderer at the
-narrower width and then only prefixed, so code, tables, diffs, images and ANSI styling are not
-re-wrapped. With `NO_COLOR` set the harness adds no colour; `›` is the cue. A chat narrower than 24
-columns uses Pi's own layout. Prose has no separate width limit: Pi renders a whole message at one
-width, so narrowing prose would also narrow its code and tables.
+Assistant prose, tool activity and the composer's draft share one text column: Pi's own one-cell
+margin. A sent user message is a bubble against the chat's right edge, one cell in from it: a thin
+border, one cell of padding on each side and no blank rows inside. It is as wide as its longest row
+and at most 80 percent of the chat; Pi's renderer wraps longer text inside it, so every row, code
+and paths included, stays left-aligned. The chat beside the sidebar rail is the chat, so a bubble
+sits next to the rail, never under it. From 24 up to 40 columns a box would cost too much width: the
+message keeps its rows and a bar marks its right edge. One blank row separates blocks when the
+speaker changes; consecutive tool rows form a group with no blank rows. Each block is drawn by Pi's
+own renderer and then only prefixed or cropped, so code, tables, diffs, images and ANSI styling are
+not re-wrapped. With `NO_COLOR` set the harness adds no colour; the border and bar are plain glyphs.
+A chat narrower than 24 columns uses Pi's own layout. Assistant prose has no separate width limit:
+Pi renders a whole message at one width, so narrowing prose would also narrow its code and tables.
 
 Pi offers no message-layout hook, so `src/transcript-layout.ts` decorates its chat container and the
 editor's container on the running renderer and restores them at shutdown.

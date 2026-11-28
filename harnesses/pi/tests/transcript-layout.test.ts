@@ -17,12 +17,16 @@ import {
 } from '@earendil-works/pi-tui'
 import { createHarness } from '../src/extension.ts'
 import {
+  bubble,
+  bubbleLimit,
+  bubbleMinimum,
   conversationContainers,
   decorate,
-  gutterMinimum,
+  edgeMarked,
+  layoutMinimum,
+  rightInset,
   separated,
   textColumn,
-  userMarker,
   zonePrefix,
 } from '../src/transcript-layout.ts'
 import { captureSession } from './session-support.ts'
@@ -126,6 +130,32 @@ function row(view: Screen, text: string) {
   return { ...at, line: view.lines[at.y]! }
 }
 
+/**
+ * The sent user turn on screen: its bordered rows, the bubble's columns, and the column where
+ * its text starts on each row.
+ */
+function sentBubble(view: Screen, text: string) {
+  const at = locate(view, text)
+  let top = at.y
+
+  while (top > 0 && !view.lines[top]!.includes('╭')) {
+    top--
+  }
+
+  let bottom = at.y
+
+  while (bottom < view.lines.length - 1 && !view.lines[bottom]!.includes('╰')) {
+    bottom++
+  }
+
+  const frame = view.lines[top]!
+  const left = visibleWidth(frame.slice(0, frame.indexOf('╭')))
+  const right = left + visibleWidth(frame.trim()) - 1
+  const rows = view.lines.slice(top + 1, bottom)
+  const starts = rows.map((line) => left + 1 + textStart(line.slice(line.indexOf('│') + 1)))
+  return { top, bottom, left, right, rows, starts }
+}
+
 /** Pi's own rendering of the final answer at the block's width, with nothing of ours applied. */
 function piAnswer(width: number) {
   const message: AssistantMessage = {
@@ -165,7 +195,7 @@ function sameAnswer(view: Screen, width: number) {
   assert.deepEqual(answerRows(view, expected.length), expected)
 }
 
-test('decorate prefixes rows without re-wrapping and moves prompt markers', () => {
+test('blocks are prefixed or cropped, never re-wrapped, and keep prompt markers', () => {
   initTheme('dark', false)
   const theme = { bg: (_: string, s: string) => s, fg: (_: string, s: string) => s } as Theme
   const zoneStart = '\x1b]133;A\x07'
@@ -176,36 +206,45 @@ test('decorate prefixes rows without re-wrapping and moves prompt markers', () =
     '\x1b[44m tail   \x1b[49m',
     zoneEnd + '\x1b[44m      \x1b[49m',
   ]
-  const user = decorate(source, 'user', 2, theme)
-  assert.equal(user.skip, 1)
-  assert.equal(user.lines.length, 2)
-  assert.ok(user.lines[0]!.startsWith(zoneStart + ' ' + userMarker), user.lines[0])
-  assert.ok(user.lines[1]!.startsWith(zoneEnd + '  '), user.lines[1])
+  const tool = decorate(['', ...source.slice(1, 3), ''], 1)
+  assert.equal(tool.row, -1)
+  assert.deepEqual(tool.lines, [' ' + source[1], ' ' + source[2]])
 
-  // Exactly the source rows follow the gutter: styling and wide characters are untouched.
-  assert.equal(user.lines[0]!.slice(zoneStart.length + 2), source[1])
-  assert.equal(user.lines[1]!.slice(zoneEnd.length + 2), source[2])
+  // Only unstyled spacer rows are trimmed; a styled panel row is content.
+  const panel = decorate(['', source[1]!, '\x1b[42m   \x1b[49m', ''], 0)
+  assert.deepEqual(panel.lines, [source[1], '\x1b[42m   \x1b[49m'])
 
-  // Only unstyled spacer rows are trimmed from other blocks; a styled panel row is content.
-  const tool = decorate(['', source[1]!, '\x1b[42m   \x1b[49m', ''], 'tool', 2, theme)
-  assert.deepEqual(tool.lines, ['  ' + source[1], '  \x1b[42m   \x1b[49m'])
+  // Rows reserved below an image keep their height.
+  assert.equal(decorate(['', '\x1b_Gf=100;AAAA\x1b\\', '', ''], 0).lines.length, 3)
+  assert.deepEqual(decorate(['', ''], 0).lines, [])
 
-  // Rows reserved below an image keep its height.
-  const image = decorate(['', '\x1b_Gf=100;AAAA\x1b\\', '', ''], 'tool', 2, theme)
-  assert.equal(image.lines.length, 3)
-  assert.deepEqual(decorate(['', ''], 'assistant', 2, theme).lines, [])
-
-  // The user panel's theme background continues under the gutter; assistant rows stay neutral.
-  const marking = {
-    bg: (token: string, s: string) => `<${token}>${s}</>`,
-    fg: (token: string, s: string) => `{${token}}${s}{/}`,
-  } as unknown as Theme
-  const panel = colour(undefined, () => decorate([' a', ' b'], 'user', 2, marking).lines)
-  assert.deepEqual(panel, [
-    `<userMessageBg>{userMessageText} ${userMarker}{/}</> a`,
-    '<userMessageBg>{userMessageText}  {/}</> b',
+  // A user bubble: the textless panel rows go, the border takes their place and the prompt
+  // markers, and the text keeps its styling and wide characters, cropped to its longest row.
+  const width = 60
+  const user = colour('1', () => bubble(source, width, 1, theme))
+  const content = visibleWidth('bold 表🙂')
+  const left = width - rightInset - (content + 4)
+  assert.equal(user.lines.length, 4)
+  assert.equal(user.lines[0], zoneStart + ' '.repeat(left) + '╭' + '─'.repeat(content + 2) + '╮')
+  assert.ok(user.lines[3]!.startsWith(zoneEnd + ' '.repeat(left) + '╰'), user.lines[3])
+  const rows = user.lines.map((line) => stripTerminalSequences(line.replace(zonePrefix, '')))
+  assert.deepEqual(rows.slice(1, 3), [
+    ' '.repeat(left) + '│ bold 表🙂 │',
+    ' '.repeat(left) + '│ tail      │',
   ])
-  assert.deepEqual(decorate([' a'], 'assistant', 2, marking).lines, ['   a'])
+  assert.ok(user.lines[1]!.includes('\x1b[1mbold'), 'Styling inside the bubble is Pi’s own')
+  assert.ok(user.lines.every((line) => visibleWidth(line) === width - rightInset))
+
+  // Long rows wrap inside the widest bubble, which never reaches the left margin.
+  const long = [' ' + 'x'.repeat(bubbleLimit(160) - 4) + ' ']
+  const wide = colour('1', () => bubble(long, 160, 1, theme))
+  assert.equal(visibleWidth(wide.lines[1]!), 160 - rightInset)
+  assert.ok(stripTerminalSequences(wide.lines[1]!).startsWith(' '.repeat(160 - 1 - 128) + '│'))
+  assert.ok(bubbleLimit(bubbleMinimum) < bubbleMinimum - textColumn - rightInset)
+
+  // A narrow chat keeps the rows and marks the right edge; Pi's own panel is untouched.
+  const narrow = colour('1', () => edgeMarked(['', ' hi', ''], 30, theme))
+  assert.deepEqual(narrow.lines.map(stripTerminalSequences), [' hi' + ' '.repeat(26) + '│'])
   assert.ok(!separated('tool', 'tool'))
   assert.ok(separated('assistant', 'tool') && separated('tool', 'assistant'))
   assert.ok(separated('user', 'user'))
@@ -272,7 +311,8 @@ test('conversation layout in the real fullscreen terminal', { timeout: 90000 }, 
   })
   await ui.until('startup', (v) => v.text.includes('Pi harness'))
 
-  // Composer: `›` in the gutter of the first row, typed text and wrapped rows at the text column.
+  // Composer: typed text and wrapped rows at the transcript's text column, the caret's own row,
+  // and no extra glyph before the draft.
   terminal.type(typed[0]!)
   terminal.key(newline)
   terminal.type(typed[1]!)
@@ -281,51 +321,47 @@ test('conversation layout in the real fullscreen terminal', { timeout: 90000 }, 
   let view = await ui.until('typed draft', (v) => v.text.includes('continuation row'))
   show('composer draft, 160 columns', view)
   const draft = row(view, typed[0]!)
-  assert.equal(draft.line.slice(0, 3), ' ' + userMarker + ' ', view.text)
+  assert.equal(draft.line.slice(0, textColumn).trim(), '', view.text)
   assert.equal(draft.x, textColumn, view.text)
   assert.equal(row(view, typed[1]!).x, textColumn, view.text)
   const wrapped = row(view, 'This last request')
-  const hanging = view.lines[wrapped.y + 1]!
-  assert.equal(textStart(hanging), textColumn, view.text)
-  assert.ok(view.lines[draft.y - 1]!.startsWith('───'), 'The border spans the gutter')
+  assert.equal(textStart(view.lines[wrapped.y + 1]!), textColumn, view.text)
+  assert.ok(view.lines[draft.y - 1]!.startsWith('───'), 'The border spans the margin')
 
-  // A click in the composer places the caret under the pointer, after the gutter.
+  // A click in the composer places the caret under the pointer.
   const target = row(view, 'and keep')
   terminal.click(target.x + 'and '.length, target.y)
   terminal.type('X')
   view = await ui.until('click edit', (v) => v.text.includes('and Xkeep'))
   terminal.key('\x7f')
   view = await ui.until('click edit undone', (v) => v.text.includes('and keep tables'))
-  const composed = [view.lines[wrapped.y]!.trimEnd(), hanging.trimEnd()]
 
   terminal.key(enter)
   view = await ui.until('answer', (v) => v.text.includes('+ const value = 1'))
   show('conversation, 160 columns', view)
 
-  // The user turn: marker, then the same rows the composer showed, wrapped at the same width.
-  const turn = row(view, typed[0]!)
-  assert.equal(turn.line.slice(0, 3), ' ' + userMarker + ' ', view.text)
-  assert.equal(turn.x, textColumn, view.text)
-  assert.equal(row(view, typed[1]!).x, textColumn, view.text)
-  const sent = row(view, 'This last request')
-  assert.deepEqual(
-    [sent.line.trimEnd(), view.lines[sent.y + 1]!.trimEnd()].map((line) => line.slice(textColumn)),
-    composed.map((line) => line.slice(textColumn)),
-    'Composer and transcript wrap the same words onto the same rows',
-  )
+  // The sent turn is a bubble against the chat's right edge, no wider than its share of the
+  // chat. Every row inside it starts at the same column: wrapped words are left-aligned.
+  const sent = sentBubble(view, typed[0]!)
+  assert.equal(sent.right, 160 - rightInset - 1, view.text)
+  assert.ok(sent.right - sent.left + 1 <= bubbleLimit(160), view.text)
+  assert.ok(sent.left > textColumn + 8, 'The bubble keeps clear of the assistant column')
+  assert.equal(sent.rows.length, 4, 'Three lines, the long one wrapped once\n' + view.text)
+  assert.deepEqual(sent.starts, Array(4).fill(sent.left + 2), view.text)
+  assert.match(sent.rows.join('\n'), /This last request[^\n]*\n[^\n]*hundred and sixty columns/)
 
-  // Assistant prose and tool rows are neutral and start at the text column.
+  // Assistant prose and tool rows start at the text column.
   const prose = row(view, opening)
   const read = row(view, 'project read')
   const search = row(view, 'project search')
   const final = row(view, 'The parser now keeps')
-  assert.equal(prose.line.slice(0, textColumn).trim(), '', 'Assistant gutter is empty')
   assert.equal(prose.x, textColumn)
   assert.equal(textStart(read.line), textColumn, view.text)
+  assert.equal(final.x, textColumn)
 
   // One blank row where the speaker changes, none inside the tool group.
-  assert.equal(view.lines[sent.y + 2]!.trim(), '', view.text)
-  assert.equal(prose.y, sent.y + 3, view.text)
+  assert.equal(view.lines[sent.bottom + 1]!.trim(), '', view.text)
+  assert.equal(prose.y, sent.bottom + 2, view.text)
   assert.equal(read.y, prose.y + 2, view.text)
   assert.equal(search.y, read.y + 1, 'Related tool rows stay together\n' + view.text)
   assert.equal(final.y, search.y + 2, view.text)
@@ -346,24 +382,44 @@ test('conversation layout in the real fullscreen terminal', { timeout: 90000 }, 
   // without copying them.
   const chat = Reflect.get(ui.mode, 'chatContainer') as Container
   const document = chat.render(160)
-  assert.ok(document.some((line) => line.startsWith('\x1b]133;A') && line.includes('Please')))
+  const zone = document.findIndex((line) => line.startsWith('\x1b]133;A'))
+  assert.ok(document[zone]!.includes('╭') && document[zone + 1]!.includes('Please'))
+  const zoneEnd = document.findIndex((line) => line.startsWith('\x1b]133;B'))
+  assert.ok(zoneEnd > zone + 1 && document[zoneEnd]!.includes('╰'), 'The turn ends at its border')
   assert.equal(chat.render(160), document, 'An unchanged frame is reused')
 
   // A split terminal: same conversation, narrower chat, same column and grouping rules.
   terminal.setSize(80, 60)
   view = await ui.until('split', (v) => v.lines.every((line) => visibleWidth(line) <= 80))
   show('same conversation, split terminal of 80 columns', view)
-  assert.equal(row(view, typed[0]!).line.slice(0, 3), ' ' + userMarker + ' ', view.text)
+  const split = sentBubble(view, typed[0]!)
+  assert.equal(split.right, 80 - rightInset - 1, view.text)
+  assert.ok(split.left >= 80 - rightInset - bubbleLimit(80), view.text)
+  assert.ok(
+    split.starts.every((start) => start === split.left + 2),
+    view.text,
+  )
+  assert.equal(row(view, opening).x, textColumn, view.text)
   assert.equal(row(view, 'project search').y, row(view, 'project read').y + 1, view.text)
   sameAnswer(view, 80)
 
-  // Below the minimum width Pi's own layout returns: no gutter, nothing lost.
-  terminal.setSize(gutterMinimum - 2, 60)
+  // A narrow pane keeps the speakers apart with a bar at the message's right edge.
+  terminal.setSize(bubbleMinimum - 8, 60)
+  view = await ui.until('compact', (v) => !v.text.includes('╭'))
+  show('compact terminal of 32 columns', view)
+  const compact = row(view, 'Please')
+  assert.equal(compact.line.trimEnd().at(-1), '│', view.text)
+  assert.equal(visibleWidth(compact.line.trimEnd()), bubbleMinimum - 8, view.text)
+  assert.equal(row(view, 'I will read').x, textColumn, view.text)
+
+  // Below the minimum width Pi's own layout returns: no decoration, nothing lost.
+  terminal.setSize(layoutMinimum - 2, 60)
   view = await ui.until('narrow', (v) => v.lines.every((line) => visibleWidth(line) <= 22))
   show('narrow terminal of 22 columns', view)
-  assert.ok(!view.text.includes(userMarker + ' Please'), view.text)
+  assert.ok(!view.text.includes('╭'), view.text)
+  assert.notEqual(row(view, 'columns.').line.trimEnd().at(-1), '│', view.text)
   terminal.setSize(160, 60)
-  view = await ui.until('wide again', (v) => v.text.includes(' ' + userMarker + ' Please'))
+  view = await ui.until('wide again', (v) => v.text.includes('│ Please'))
 
   // Clicking a tool row still opens its details; clicking it again folds them.
   const tool = row(view, 'project read')
@@ -390,11 +446,11 @@ test('conversation layout in the real fullscreen terminal', { timeout: 90000 }, 
   view = await ui.until('history', (v) => draftRow(v) > row(v, '+ const value').y)
   show('history restored into the composer', view)
   const restored = draftRow(view)
-  assert.equal(view.lines[restored]!.slice(0, 3), ' ' + userMarker + ' ', view.text)
+  assert.equal(textStart(view.lines[restored]!), textColumn, view.text)
   assert.equal(textStart(view.lines[restored + 1]!), textColumn, view.text)
 
-  // The user turn's theme background starts in the gutter. Under NO_COLOR the harness adds no
-  // styling: the cue is the glyph alone and the words are unchanged.
+  // The bubble's border is drawn in a muted theme colour. Under NO_COLOR the harness adds no
+  // styling: the border is plain and the words are unchanged.
   const turnRow = (value: string | undefined) =>
     colour(value, () => {
       chat.invalidate()
@@ -405,9 +461,9 @@ test('conversation layout in the real fullscreen terminal', { timeout: 90000 }, 
     })
   const coloured = turnRow(undefined)
   const monochrome = turnRow('1')
-  assert.ok(coloured.startsWith('\x1b['), 'The panel styling begins in the gutter')
-  assert.ok(coloured.indexOf(userMarker) > 0, JSON.stringify(coloured))
-  assert.ok(monochrome.startsWith(' ' + userMarker), JSON.stringify(monochrome))
+  const border = coloured.indexOf('│')
+  assert.ok(coloured.slice(0, border).includes('\x1b['), 'The border is styled')
+  assert.match(monochrome, /^ +│/, JSON.stringify(monochrome))
   assert.equal(stripTerminalSequences(monochrome), stripTerminalSequences(coloured))
 
   // Shutdown restores Pi's own containers.
@@ -416,11 +472,19 @@ test('conversation layout in the real fullscreen terminal', { timeout: 90000 }, 
   assert.ok(found && !Object.hasOwn(found.chat, 'render') && !Object.hasOwn(found.dock, 'render'))
 })
 
-test('NO_COLOR keeps the gutter cue as a glyph without harness styling', () => {
+test('NO_COLOR keeps the bubble and edge bar as plain glyphs', () => {
   const theme = {
     bg: () => assert.fail('No harness background under NO_COLOR'),
     fg: () => assert.fail('No harness colour under NO_COLOR'),
   } as unknown as Theme
-  const { lines } = colour('1', () => decorate([' hello', ' world'], 'user', 2, theme))
-  assert.deepEqual(lines, [' ' + userMarker + ' hello', '   world'])
+  const { lines } = colour('1', () => bubble([' hello', ' world'], 50, 1, theme))
+  const left = ' '.repeat(50 - rightInset - 9)
+  assert.deepEqual(lines.map(stripTerminalSequences), [
+    left + '╭───────╮',
+    left + '│ hello │',
+    left + '│ world │',
+    left + '╰───────╯',
+  ])
+  const marked = colour('1', () => edgeMarked([' hello'], 30, theme).lines)
+  assert.deepEqual(marked.map(stripTerminalSequences), [' hello' + ' '.repeat(23) + '│'])
 })

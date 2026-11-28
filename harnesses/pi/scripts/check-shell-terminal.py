@@ -102,7 +102,7 @@ class Terminal:
 
 def compact(view):
     hidden = ('"content":', RAW_FIRST, RAW_SECOND, RAW_OUTPUT)
-    return (view.count("PR #61") == 1 and "project read · guide.md" in view and "Failed ·" in view
+    return (view.count("PR #61") == 1 and "project read · guide.md" in view and "· Failed" in view
             and "2 calls" in view and "1 failed" in view and BLOCKER in view
             and "conflict" in view.lower() and all(marker not in view for marker in hidden))
 

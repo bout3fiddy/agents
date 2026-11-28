@@ -8,7 +8,7 @@ import { HandoffStore } from '../src/handoff-store.ts'
 import { jobStore } from '../src/job-tools.ts'
 import { SidebarModel } from '../src/sidebar-model.ts'
 import { chatColumns, railLimits, sidebarColumns } from '../src/sidebar-ui.ts'
-import { userMarker } from '../src/transcript-layout.ts'
+import { rightInset } from '../src/transcript-layout.ts'
 import { captureSession } from './session-support.ts'
 import { fixture } from './support.ts'
 import { interactive, locate, VirtualTerminal, type Screen } from './terminal-support.ts'
@@ -219,7 +219,7 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, asyn
   // the chat beside the rail keeps the conversation's text column.
   assert.ok(traceFree(view.text), view.text)
   assert.match(chat(view), /Jobs · j\d+ (Working|Checking|Delivering)/)
-  assert.match(chat(view), /^ {3}Noted\./m)
+  assert.match(chat(view), /^ Noted\./m)
 
   // Friendly inline cards replace raw guidance; the dispatcher still receives it.
   assert.ok(!view.text.includes('[pi-project-result]'), view.text)
@@ -308,7 +308,7 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, asyn
   await ui.until('focused again', (v) => rail(v).includes('Esc editor'))
   terminal.type('h')
   view = await ui.until('typing returns to editor', (v) => rail(v).includes('/sidebar to'))
-  assert.match(chat(view), new RegExp(`^ ${userMarker} h\\s*$`, 'm'))
+  assert.match(chat(view), /^ h\s*$/m)
   terminal.key('\x7f')
 
   // The /workers panel entry point opens the Workers tab; /sidebar hide and show toggle it.
@@ -407,4 +407,34 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, asyn
   view = await ui.until('reset', beside)
   terminal.type('kept')
   await ui.until('draft after width change', (v) => chat(v).includes('kept'))
+
+  // A sent message is a content-sized bubble against the chat's right edge, beside the rail
+  // and never under it, at this width and after a resize that keeps the rail.
+  for (let index = 0; index < 'kept'.length; index++) {
+    terminal.key('\x7f')
+  }
+
+  const note = 'Keep this note beside the rail'
+  command(note)
+  const bubbleBeside = (v: Screen) => {
+    const found = locate(v, '│ ' + note)
+    const line = v.lines[found.y]!
+    const right = found.x + visibleWidth('│ ' + note + ' │') - 1
+    return beside(v) && sliceByColumn(line, right, 1, true) === '│'
+      ? { ...found, right }
+      : undefined
+  }
+
+  for (const columns of [132, threshold - 6]) {
+    size(columns)
+    view = await ui.until(`bubble at ${columns}`, (v) => {
+      try {
+        return Boolean(bubbleBeside(v))
+      } catch {
+        return false
+      }
+    })
+    const sent = bubbleBeside(view)!
+    assert.equal(sent.right, railStart(at) - rightInset - 1, view.text)
+  }
 })

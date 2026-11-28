@@ -6,6 +6,7 @@ import {
   truncateToWidth,
   type Component,
 } from '@earendil-works/pi-tui'
+import { deliberateDetails, openOnClick } from './tool-activity.ts'
 import { terminalText } from './workers-render.ts'
 
 type Call = CodemodeToolDetails['calls'][number]
@@ -112,14 +113,18 @@ function preview(item: string) {
 export const inspectionRenderers: ToolRenderers = {
   renderShell: 'self',
   renderCall(_args, theme, ctx) {
-    if (!ctx.expanded) {
+    const expanded = deliberateDetails(ctx, !ctx.isPartial)
+
+    if (!expanded) {
       ctx.state.inspectionRaw = false
     }
 
-    return row(theme.fg('toolTitle', theme.bold((ctx.expanded ? '▾ ' : '▸ ') + 'Inspection')))
+    const heading = row(theme.fg('toolTitle', theme.bold((expanded ? '▾ ' : '▸ ') + 'Inspection')))
+    return { ...heading, handleMouse: openOnClick(ctx, !ctx.isPartial) }
   },
   renderResult(result, options, theme, ctx) {
-    const { expanded, isPartial } = options
+    const { isPartial } = options
+    const expanded = deliberateDetails(ctx, !isPartial)
     const view = new Container()
     const details = result.details as CodemodeToolDetails | undefined
     const calls = Array.isArray(details?.calls) ? details.calls : []

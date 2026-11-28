@@ -8,7 +8,9 @@ import {
 import {
   Container,
   MouseRegion,
+  sliceByColumn,
   stripTerminalSequences,
+  visibleWidth,
   type Component,
   type TUI,
   type TuiMouseEvent,
@@ -17,12 +19,16 @@ import {
 import { invariant } from './invariant.ts'
 
 /**
- * Conversation layout for Pi's transcript and composer. Every transcript block and the composer
- * share one text column: a one-cell margin, then a two-cell speaker gutter. A user turn shows
- * `›` in its gutter on a theme background; assistant prose and tool rows keep a neutral, empty
- * gutter. Wrapped rows hang under the text column because each block renders at the narrower
- * width with its own renderer. Lines are only prefixed, never re-wrapped, so ANSI styling, code,
- * tables, diffs and images keep the renderer's exact output.
+ * Conversation layout for Pi's transcript and composer.
+ *
+ * Assistant prose, tool activity and the composer share one text column: Pi's own one-cell
+ * margin. A sent user message is a bubble against the right edge of the chat: a thin border, one
+ * cell of padding on each side, as wide as its longest row and at most `bubbleShare` percent of
+ * the chat. Pi's own renderer wraps the message at the bubble's inner width, so the text stays
+ * left-aligned inside it, code and paths included. From `layoutMinimum` up to `bubbleMinimum`
+ * columns a full box would cost too much width: the message keeps its rows and a bar marks its
+ * right edge. Rows are cropped or prefixed, never re-wrapped, so ANSI styling, code, tables,
+ * diffs and images keep the renderer's exact output.
  *
  * Pi exposes no hook for message layout. Its interactive mode mounts one component tree on the
  * renderer: the document (header, resources, chat) first, then the input dock containers. This
@@ -30,16 +36,30 @@ import { invariant } from './invariant.ts'
  * touching Pi's classes, and removes the decoration on shutdown. `tests/transcript-layout.test.ts`
  * fails if a Pi update moves either container.
  */
-export const textColumn = 3
-export const userMarker = '›'
+export const textColumn = 1
 
 /** Below this chat width Pi's own layout is used unchanged. */
-export const gutterMinimum = 24
+export const layoutMinimum = 24
+
+/** From this chat width a user message is a bordered bubble; below it an edge bar marks it. */
+export const bubbleMinimum = 40
+
+/** The widest a bubble grows, in percent of the chat width. */
+export const bubbleShare = 80
+
+/** Cells between a bubble and the right edge of the chat, matching the left margin. */
+export const rightInset = 1
+
+/** Border and padding cells a bubble adds around its text, per row. */
+const bubbleFrame = 4
 
 const decorated = Symbol.for('pi-harness.transcript-layout')
 
 const escape = String.fromCharCode(27)
 const bell = String.fromCharCode(7)
+
+/** Ends any style or hyperlink a cropped row left open, before the bubble's right border. */
+const reset = escape + '[0m' + escape + ']8;;' + bell
 
 /** OSC 133 prompt-zone markers. Pi's renderers only recognize them at the start of a line. */
 export const zonePrefix = new RegExp(`^(?:${escape}\\]133;[ABC](?:${bell}|${escape}\\\\))+`)
@@ -51,15 +71,19 @@ function imageRow(line: string) {
 
 export type Speaker = 'user' | 'assistant' | 'tool' | 'other'
 
-/** One transcript block as shown: its rows and where they come from in the child's own output. */
-type Block = {
+/**
+ * Rows a block shows. The child's own row 0 is shown at row `row` (negative when its first rows
+ * were trimmed) and its column 0 at column `left`.
+ */
+export type Placed = { lines: string[]; left: number; row: number }
+
+/** One transcript block as shown, with the child's own output it was placed from. */
+type Block = Placed & {
   child: Component
   speaker: Speaker
   width: number
-  prefix: number
-  skip: number
+  childWidth: number
   source: readonly string[]
-  lines: readonly string[]
   region: MouseRegion
 }
 
@@ -98,10 +122,10 @@ export function separated(before: Speaker, after: Speaker) {
 
 /**
  * Cells a block already leaves before its text. Pi pads messages and framed tool output by its
- * `outputPad` setting; a tool that renders its own shell, as Pi's edit tool and the harness's
- * activity rows do, starts at its first cell.
+ * `outputPad` setting; a tool that renders its own shell, as the harness's activity rows do,
+ * starts at its first cell.
  */
-function leadingPad(child: Component) {
+export function leadingPad(child: Component) {
   if (child instanceof ToolExecutionComponent) {
     const definition = Reflect.get(child, 'toolDefinition') as { renderShell?: string } | undefined
 
@@ -139,30 +163,19 @@ function zoneMarkers(lines: readonly string[]) {
   return lines.map((line) => zonePrefix.exec(line)?.[0] ?? '').join('')
 }
 
-function gutter(speaker: Speaker, first: boolean, prefix: number, theme: Theme) {
-  invariant(prefix >= 2, 'The gutter has room for its marker')
-  const cells = speaker === 'user' && first ? ' ' + userMarker + ' '.repeat(prefix - 2) : ''
-  const padded = cells || ' '.repeat(prefix)
-
-  if (speaker !== 'user' || plain()) {
-    return padded
-  }
-
-  return theme.bg('userMessageBg', theme.fg('userMessageText', padded))
+type Trimmed = {
+  first: number
+  lead: string
+  trail: string
+  rows: { own: string; text: string }[]
 }
 
 /**
- * Trim a block's own spacer rows and prefix the rest with the gutter. Prompt markers on trimmed
- * rows move to the first or last shown row so prompt navigation still finds every turn. Rows
+ * A block's rows without its own spacer rows, each split from its prompt markers. The markers of
+ * trimmed rows are kept in `lead` and `trail`, so prompt navigation still finds every turn. Rows
  * after an image are kept: they reserve the image's height.
  */
-export function decorate(
-  source: readonly string[],
-  speaker: Speaker,
-  prefix: number,
-  theme: Theme,
-): { skip: number; lines: string[] } {
-  const spacer = speaker === 'user' ? textlessRow : emptyRow
+function trim(source: readonly string[], spacer: (line: string) => boolean): Trimmed {
   let first = 0
 
   while (first < source.length && spacer(source[first]!)) {
@@ -177,16 +190,102 @@ export function decorate(
     }
   }
 
-  const lead = zoneMarkers(source.slice(0, first))
-  const trail = zoneMarkers(source.slice(last + 1))
-  const kept = source.slice(first, last + 1)
-  const lines = kept.map((line, index) => {
+  const rows = source.slice(first, last + 1).map((line) => {
     const own = zonePrefix.exec(line)?.[0] ?? ''
-    const markers = (index === 0 ? lead : '') + own + (index === kept.length - 1 ? trail : '')
-    return markers + gutter(speaker, index === 0, prefix, theme) + line.slice(own.length)
+    return { own, text: line.slice(own.length) }
   })
-  invariant(lines.length <= source.length, 'Decoration never adds rows')
-  return { skip: first, lines }
+  invariant(rows.length <= source.length, 'Trimming never adds rows')
+  const lead = zoneMarkers(source.slice(0, first))
+  return { first, lead, trail: zoneMarkers(source.slice(last + 1)), rows }
+}
+
+/** Assistant, tool and other blocks: spacer rows trimmed, text moved to the shared column. */
+export function decorate(source: readonly string[], prefix: number): Placed {
+  invariant(prefix >= 0, 'A block is never moved left of its own output')
+  const { first, lead, trail, rows } = trim(source, emptyRow)
+  const lines = rows.map((row, index) => {
+    const markers = (index === 0 ? lead : '') + row.own + (index === rows.length - 1 ? trail : '')
+    return markers + ' '.repeat(prefix) + row.text
+  })
+  return { lines, left: prefix, row: -first }
+}
+
+function frameStyle(theme: Theme) {
+  return (text: string) => (plain() ? text : theme.fg('borderMuted', text))
+}
+
+/** The widest bubble for a chat width, border and padding included. */
+export function bubbleLimit(width: number) {
+  invariant(width >= bubbleMinimum, 'Only a wide chat has bubbles')
+  const share = Math.floor((width * bubbleShare) / 100)
+  return Math.min(width - textColumn - rightInset, Math.max(bubbleMinimum - 8, share))
+}
+
+/** The width Pi renders a user message at, so it wraps inside the bubble or beside the bar. */
+export function userWidth(width: number, pad: number) {
+  return width >= bubbleMinimum ? bubbleLimit(width) - bubbleFrame + 2 * pad : width - 2
+}
+
+/**
+ * A sent user message as a bubble against the right edge. Pi drew the message at the bubble's
+ * widest inner width with its own panel padding; each row is cropped to the longest row's cells
+ * plus one padding cell on each side, so a short message gets a small bubble and the panel
+ * colour fills it evenly.
+ */
+export function bubble(source: readonly string[], width: number, pad: number, theme: Theme) {
+  const inner = bubbleLimit(width) - bubbleFrame
+  invariant(inner >= 1, 'A bubble has room for text')
+  const { first, lead, trail, rows } = trim(source, textlessRow)
+
+  if (rows.length === 0) {
+    return { lines: [], left: 0, row: 0 }
+  }
+
+  const used = rows.map((row) => visibleWidth(stripTerminalSequences(row.text).trimEnd()) - pad)
+  const content = Math.min(inner, Math.max(1, ...used))
+  const left = width - rightInset - (content + bubbleFrame)
+  const style = frameStyle(theme)
+  const indent = ' '.repeat(left)
+  const edge = '─'.repeat(content + 2)
+  const middle = rows.map((row, index) => {
+    const cells =
+      pad >= 1
+        ? sliceByColumn(row.text, pad - 1, content + 2, true)
+        : ' ' + sliceByColumn(row.text, 0, content, true) + ' '
+    const fill = ' '.repeat(Math.max(0, content + 2 - visibleWidth(cells)))
+    const own = index === 0 || index === rows.length - 1 ? '' : row.own
+    return own + indent + style('│') + cells + reset + fill + style('│')
+  })
+
+  // Prompt markers belong at the start of the bubble's first and last rows.
+  const opening = lead + (rows[0]?.own ?? '')
+  const closing = (rows.length > 1 ? rows.at(-1)!.own : '') + trail
+  const lines = [
+    opening + indent + style('╭' + edge + '╮'),
+    ...middle,
+    closing + indent + style('╰' + edge + '╯'),
+  ]
+  invariant(
+    lines.every((line) => visibleWidth(line) <= width - rightInset),
+    'A bubble fits inside the chat',
+  )
+  return { lines, left: pad >= 1 ? left + 2 - pad : left + 2, row: 1 - first }
+}
+
+/** A narrow chat: the message keeps its rows and a bar marks its right edge. */
+export function edgeMarked(source: readonly string[], width: number, theme: Theme): Placed {
+  const { first, lead, trail, rows } = trim(source, textlessRow)
+  const style = frameStyle(theme)
+  const lines = rows.map((row, index) => {
+    const markers = (index === 0 ? lead : '') + row.own + (index === rows.length - 1 ? trail : '')
+    const fill = ' '.repeat(Math.max(0, width - 2 - visibleWidth(row.text)))
+    return markers + row.text + reset + fill + ' ' + style('│')
+  })
+  invariant(
+    lines.every((line) => visibleWidth(line) <= width),
+    'Edge-marked rows fit inside the chat',
+  )
+  return { lines, left: 0, row: -first }
 }
 
 class TranscriptLayout implements Layout {
@@ -206,8 +305,10 @@ class TranscriptLayout implements Layout {
 
   private block(child: Component, width: number): Block {
     const speaker = speakerOf(child)
-    const prefix = textColumn - leadingPad(child)
-    const source = child.render(width - prefix)
+    const pad = leadingPad(child)
+    const prefix = textColumn - pad
+    const childWidth = speaker === 'user' ? userWidth(width, pad) : width - prefix
+    const source = child.render(childWidth)
     const cached = this.blocks.get(child)
 
     // Some components draw a fresh array of the same rows each frame; reuse their block too.
@@ -215,15 +316,20 @@ class TranscriptLayout implements Layout {
       return cached
     }
 
-    const { skip, lines } = decorate(source, speaker, prefix, this.theme)
+    const placed =
+      speaker !== 'user'
+        ? decorate(source, prefix)
+        : width >= bubbleMinimum
+          ? bubble(source, width, pad, this.theme)
+          : edgeMarked(source, width, this.theme)
     const region = cached?.region ?? new MouseRegion(child, () => undefined)
-    const block = { child, speaker, width, prefix, skip, source, lines, region }
+    const block = { ...placed, child, speaker, width, childWidth, source, region }
     this.blocks.set(child, block)
     return block
   }
 
   render(width: number): readonly string[] {
-    if (width < gutterMinimum) {
+    if (width < layoutMinimum) {
       this.frame = undefined
       return Container.prototype.render.call(this.chat, width)
     }
@@ -259,7 +365,7 @@ class TranscriptLayout implements Layout {
   }
 
   handleMouse(event: TuiMouseEvent) {
-    if (event.width < gutterMinimum) {
+    if (event.width < layoutMinimum) {
       return Container.prototype.handleMouse.call(this.chat, event)
     }
 
@@ -276,15 +382,21 @@ class TranscriptLayout implements Layout {
     const index = frame.tops.findLastIndex((top) => top <= event.y)
     const block = frame.blocks[index]
 
-    if (!block || event.y >= frame.tops[index]! + block.lines.length || event.x < block.prefix) {
+    if (!block || event.y >= frame.tops[index]! + block.lines.length || event.x < block.left) {
+      return undefined
+    }
+
+    const y = event.y - frame.tops[index]! - block.row
+
+    if (y < 0 || y >= block.source.length) {
       return undefined
     }
 
     return block.region.handleMouse({
       ...event,
-      x: event.x - block.prefix,
-      y: event.y - frame.tops[index]! + block.skip,
-      width: event.width - block.prefix,
+      x: event.x - block.left,
+      y,
+      width: block.childWidth,
       height: block.source.length,
     })
   }
@@ -296,9 +408,9 @@ function isEditor(component: Component | undefined): component is Editor {
 }
 
 /**
- * The composer uses the transcript's text column: `›` in the gutter of its first row, wrapped
- * and later rows hanging under the text. At padding 0 or 1 it wraps at the same width as a user
- * turn. Its borders extend across the gutter. Dialogs that replace the editor are left alone.
+ * The composer's text starts at the transcript's text column, so the draft and the messages
+ * line up. Its borders extend across the added cells. With the editor's own padding at or past
+ * the column, or with a dialog in place of the editor, Pi's drawing is used unchanged.
  */
 class ComposerLayout implements Layout {
   private cache?: { source: readonly string[]; prefix: number; lines: readonly string[] }
@@ -313,21 +425,18 @@ class ComposerLayout implements Layout {
 
   private editor() {
     const [child] = this.dock.children
-    return this.dock.children.length === 1 && isEditor(child) ? child : undefined
-  }
-
-  private prefix(editor: Editor) {
-    return Math.max(2, textColumn - editor.getPaddingX())
+    const editor = this.dock.children.length === 1 && isEditor(child) ? child : undefined
+    return editor && textColumn - editor.getPaddingX() > 0 ? editor : undefined
   }
 
   render(width: number): readonly string[] {
     const editor = this.editor()
 
-    if (!editor || width < gutterMinimum) {
+    if (!editor || width < layoutMinimum) {
       return Container.prototype.render.call(this.dock, width)
     }
 
-    const prefix = this.prefix(editor)
+    const prefix = textColumn - editor.getPaddingX()
     const source = editor.render(width - prefix)
 
     if (this.cache?.source === source && this.cache.prefix === prefix) {
@@ -338,15 +447,9 @@ class ComposerLayout implements Layout {
       editor.borderColor && !plain() ? editor.borderColor(text) : text
     const rows = Reflect.get(editor, 'renderedVisibleLineCount')
     const bottom = typeof rows === 'number' ? rows + 1 : -1
-    const lines = source.map((line, row) => {
-      if (row === 0 || row === bottom) {
-        return style('─'.repeat(prefix)) + line
-      }
-
-      return (
-        (row === 1 ? ' ' + style(userMarker) + ' '.repeat(prefix - 2) : ' '.repeat(prefix)) + line
-      )
-    })
+    const lines = source.map((line, row) =>
+      row === 0 || row === bottom ? style('─'.repeat(prefix)) + line : ' '.repeat(prefix) + line,
+    )
     this.cache = { source, prefix, lines }
     return lines
   }
@@ -354,7 +457,7 @@ class ComposerLayout implements Layout {
   handleMouse(event: TuiMouseEvent) {
     const editor = this.editor()
 
-    if (!editor || event.width < gutterMinimum) {
+    if (!editor || event.width < layoutMinimum) {
       return Container.prototype.handleMouse.call(this.dock, event)
     }
 
@@ -362,7 +465,7 @@ class ComposerLayout implements Layout {
       this.region = { editor, region: new MouseRegion(editor, () => undefined) }
     }
 
-    const prefix = this.prefix(editor)
+    const prefix = textColumn - editor.getPaddingX()
     return this.region.region.handleMouse({
       ...event,
       x: Math.max(0, event.x - prefix),

@@ -10,7 +10,7 @@ import {
 } from '@earendil-works/pi-tui'
 import { ShellActivity, type ShellCall } from './shell-activity.ts'
 import { inspectionRenderers } from './inspection-render.ts'
-import { compactTool } from './tool-activity.ts'
+import { compactTool, deliberateDetails } from './tool-activity.ts'
 import { describeShell } from './shell-outcome.ts'
 
 function commandFrom(args: unknown) {
@@ -89,6 +89,7 @@ export function shellRenderers(activity: ShellActivity): ToolRenderers {
     renderCall(args, theme, ctx) {
       const command = commandFrom(args)
       const state: RowState = ctx.state
+      const deliberate = deliberateDetails(ctx, !ctx.isPartial)
       let header = false
       let row = -1
       return new MouseRegion(
@@ -112,7 +113,7 @@ export function shellRenderers(activity: ShellActivity): ToolRenderers {
             }
 
             const { group, call } = item
-            const expanded = ctx.expanded || group.open
+            const expanded = deliberate || group.open
             header = group.calls[0] === call
             row = -1
             const lines: string[] = []
@@ -145,7 +146,7 @@ export function shellRenderers(activity: ShellActivity): ToolRenderers {
 
             if (expanded) {
               row = lines.length
-              const raw = ctx.expanded || state.raw
+              const raw = deliberate || state.raw
               const marker = raw ? '  ▾ ' : '  ▸ '
               lines.push(fit(marker + cleanLine(call.purpose)))
               const outcome = call.outcome
@@ -215,8 +216,10 @@ export function registerShellActivity(pi: ExtensionAPI) {
       return inspectionRenderers
     }
 
+    // Pi's edit renderer draws its preview diff as applied even when the edit was refused, so
+    // edits get the compact row too. Other self-framed renderers keep their own design.
     const base = next()
-    return base?.renderShell === 'self' ? base : compactTool(name, base)
+    return base?.renderShell === 'self' && name !== 'edit' ? base : compactTool(name, base)
   })
   pi.on('session_start', (_event, ctx) => {
     if (ctx.mode === 'tui') {
