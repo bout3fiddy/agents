@@ -37,7 +37,7 @@ if (['whiteboard-link', 'whiteboard-poll'].includes(command)) {
 }
 if (command === 'whiteboard-link') {
   fs.writeFileSync(file, 'private-binding-marker', { mode: 0o600 })
-  Object.assign(reply, { binding_file: file,
+  Object.assign(reply, { binding_file: file, native: args.includes('--native'),
     draw_url: 'http://lan/draw', stage_url: 'http://lan/stage' })
 } else if (fs.readFileSync(field('--binding'), 'utf8') !== 'private-binding-marker') {
   process.exit(2)
@@ -48,18 +48,12 @@ if (command === 'whiteboard-link') {
   if (fs.existsSync('padded')) reply.padding = ' '.repeat(Number(fs.readFileSync('padded', 'utf8')))
   const events = fs.existsSync('events.json') ? JSON.parse(fs.readFileSync('events.json')) : []
   Object.assign(reply, {sketch_hash:'hash', agent_revision:0, events, token:'private-marker'})
-} else if (command === 'whiteboard-snapshot') {
+} else if (command === 'whiteboard-scene') {
   reply.details = { scoped_token: 'private-marker' }
 } else if (field('--file') === 'large') {
   reply.padding = 'x'.repeat(1024 * 1024)
-} else if (field('--file') === 'closed') {
-  console.error('private-marker')
-  console.log(JSON.stringify({status:'failure', code:'stage_closed', message:'private-marker'}))
-  process.exit(2)
-} else if (field('--file') === 'conflict') {
-  const conflict = { status: 'failure', code: 'revision_conflict', message: 'private-marker' }
-  console.log(JSON.stringify(conflict))
-  process.exit(2)
+} else if (field('--file') === 'private') {
+  reply.details = { credential: 'private-marker' }
 } else {
   reply.args = args
 }
@@ -86,15 +80,28 @@ test('CLI argv, binding privacy, flat envelopes and output cap', async (t) => {
   const endpoint = await openBoardEndpoint(subdir, 'host')
   const signal = new AbortController().signal
   assert.equal(endpoint.binding, join(root, '.pi/traces/harness/whiteboards/host.json'))
+
+  // Untyped callers cannot dispatch retired verbs, even when a CLI still implements them.
+
+  for (const verb of ['snapshot', 'preview', 'publish']) {
+    await assert.rejects(
+      endpoint.run(verb as Parameters<typeof endpoint.run>[0], [], signal),
+      /Unsupported whiteboard command/,
+    )
+  }
+
+  await assert.rejects(endpoint.run('link', [], signal), /Only native links/)
   const silent = join(subdir, 'silent-cli')
   await writeFile(silent, '')
-  await assert.rejects(endpoint.run('link', [], signal), /protocol mismatch: pih requests 4/)
+  await assert.rejects(
+    endpoint.run('link', ['--native'], signal),
+    /protocol mismatch: pih requests 4/,
+  )
   await rm(silent)
   const linked = parseLink(
-    await endpoint.run('link', [], signal),
+    await endpoint.run('link', ['--native'], signal),
     'host',
     endpoint.binding,
-    'legacy',
   )
   assert.equal(linked.draw, 'http://lan/draw')
   execFileSync('git', ['check-ignore', '--', endpoint.binding], { cwd: root })
@@ -150,28 +157,18 @@ test('CLI argv, binding privacy, flat envelopes and output cap', async (t) => {
   await assert.rejects(endpoint.run('poll', [], signal), /poll failed/)
   await rm(padding)
   const args = ['--file', 'with space; echo not-a-shell']
-  const published = await endpoint.run('publish', args, signal)
-  assert.deepEqual(published.args, ['--binding', endpoint.binding, ...args, '--json'])
+  const edited = await endpoint.run('edit', args, signal)
+  assert.deepEqual(edited.args, ['--binding', endpoint.binding, ...args, '--json'])
 
-  for (const file of ['large', 'closed', 'conflict']) {
-    await assert.rejects(endpoint.run('publish', ['--file', file], signal), (error: Error) => {
+  for (const file of ['large', 'private']) {
+    await assert.rejects(endpoint.run('edit', ['--file', file], signal), (error: Error) => {
       assert.doesNotMatch(JSON.stringify(error) + error.stack, /private-marker|with space/)
-      assert.match(error.message, /Whiteboard publish failed/)
-
-      if (file === 'closed') {
-        assert.match(error.message, /Reopen the Mac stage/)
-      }
-
-      // Publish owns only the agent print; its revision guards that layer, not a retired canvas.
-      if (file === 'conflict') {
-        assert.match(error.message, /The agent print changed\. Take a fresh snapshot\./)
-      }
-
+      assert.match(error.message, /edit outcome is unknown/)
       return true
     })
   }
 
-  await assert.rejects(endpoint.run('snapshot', [], signal), /snapshot failed/)
+  await assert.rejects(endpoint.run('scene', [], signal), /scene failed/)
   await writeFile(join(subdir, 'slow-poll'), '')
   const deadline = AbortSignal.timeout(6000)
   await assert.rejects(endpoint.run('poll', [], deadline), /poll failed/)
@@ -180,7 +177,7 @@ test('CLI argv, binding privacy, flat envelopes and output cap', async (t) => {
   await assert.rejects(endpoint.run('poll', [], signal), /0600/)
   await rm(endpoint.binding)
   await symlink(bin, endpoint.binding)
-  await assert.rejects(endpoint.run('link', [], signal), /Unsafe/)
+  await assert.rejects(endpoint.run('link', ['--native'], signal), /Unsafe/)
   await assert.rejects(openBoardEndpoint(root, '../unscoped'), /session owner/)
   process.env.PI_WHITEBOARD_BIN = join(root, 'absent')
   await assert.rejects(openBoardEndpoint(root, 'host'), /Install tldraw-sync on PATH/)
@@ -221,7 +218,8 @@ test('a protocol mismatch names the launcher, CLI and daemon versions', async (t
         await writeFile(endpoint.binding, 'private-binding-marker', { mode: 0o600 })
       }
 
-      errors.push(await endpoint.run(command, [], signal).catch((error) => error))
+      const args = command === 'link' ? ['--native'] : []
+      errors.push(await endpoint.run(command, args, signal).catch((error) => error))
       await rm(endpoint.binding, { force: true })
     }
 
@@ -264,5 +262,5 @@ test('a protocol mismatch names the launcher, CLI and daemon versions', async (t
   await set('cli-protocol', 4)
   await set('daemon-protocol', 4)
   const endpoint = await openBoardEndpoint(root, 'host')
-  assert.equal((await endpoint.run('link', [], signal)).protocol, 4)
+  assert.equal((await endpoint.run('link', ['--native'], signal)).protocol, 4)
 })

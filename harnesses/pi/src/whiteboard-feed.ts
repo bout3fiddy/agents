@@ -20,25 +20,11 @@ import {
   batchLimit,
   boardArguments,
   parsePoll,
-  preview,
-  publication,
-  canvasSnapshot,
   sameBoard,
   type BoardEvent,
   type BoardInput,
   type BoardLink,
-  type BoardMode,
 } from './whiteboard-protocol.ts'
-
-// The actions each mode answers. A cross-mode action never reaches the CLI.
-const modeActions: Record<BoardMode, BoardInput['action'][]> = {
-  native: ['status', 'scene', 'edit', 'ack'],
-  legacy: ['status', 'snapshot', 'preview', 'publish', 'ack'],
-}
-const modeHint: Record<BoardMode, string> = {
-  native: 'This is a native board: use scene and edit; it has no snapshot, preview or publish.',
-  legacy: 'This is a legacy board: use snapshot, preview and publish; it has no scene or edit.',
-}
 
 /** Reads at most one byte over the CLI bound, from one open regular file. */
 async function editFile(path: string) {
@@ -420,10 +406,6 @@ export class BoardFeed {
       // The listener reports receipt failures. Recheck this action's own preconditions below.
       await this.receiving?.catch(() => {})
 
-      if (!modeActions[this.link.mode].includes(input.action)) {
-        throw new Error(modeHint[this.link.mode])
-      }
-
       const args = boardArguments(input)
       signal.throwIfAborted()
 
@@ -470,24 +452,14 @@ export class BoardFeed {
         return scene
       }
 
-      if (input.action === 'ack') {
-        if ('session' in data) {
-          sameBoard(data, this.link)
-        }
+      invariant(input.action === 'ack', 'Only ACK remains after handling scene and edit')
 
-        this.events = this.events.filter((e) => e.id !== input.event)
-        return { ...this.link, event: input.event, state: input.state }
+      if ('session' in data) {
+        sameBoard(data, this.link)
       }
 
-      if (input.action === 'publish') {
-        return publication(data, this.link)
-      }
-
-      if (input.action === 'preview') {
-        return preview(data, this.link, input.controls)
-      }
-
-      return canvasSnapshot(data, this.link)
+      this.events = this.events.filter((e) => e.id !== input.event)
+      return { ...this.link, event: input.event, state: input.state }
     } finally {
       this.acting = false
     }

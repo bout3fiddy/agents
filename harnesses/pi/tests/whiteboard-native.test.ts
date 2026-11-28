@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -149,7 +149,8 @@ test('scene and edit replies must match the flat released envelopes', () => {
     assert.throws(() => nativeScene({ ...scene, ...change }, native), /mismatched/)
   }
 
-  assert.throws(() => nativeScene(scene, { ...native, mode: 'legacy' }), /Invariant/)
+  const obsolete = { ...native, mode: 'legacy' }
+  assert.throws(() => nativeScene(scene, obsolete as typeof native), /Invariant/)
 
   const request = editRequest(bytes(addition))
   const minted = [{ placeholder: 'shape:new-first', id: 'shape:minted' }]
@@ -195,7 +196,7 @@ test('scene and edit replies must match the flat released envelopes', () => {
   }
 })
 
-test('a native link must echo native; a legacy link must not claim it', () => {
+test('a native link must explicitly confirm the board is native', () => {
   const linked = {
     protocol: 4,
     status: 'success',
@@ -206,27 +207,14 @@ test('a native link must echo native; a legacy link must not claim it', () => {
     draw_url: 'http://fixture/draw',
     stage_url: 'http://fixture/stage',
   }
-  assert.equal(
-    parseLink({ ...linked, native: true }, 'host', '/private', 'native').link.mode,
-    'native',
-  )
-  assert.equal(parseLink(linked, 'host', '/private', 'legacy').link.mode, 'legacy')
-  assert.equal(
-    parseLink({ ...linked, native: false }, 'host', '/private', 'legacy').link.mode,
-    'legacy',
-  )
+  assert.equal(parseLink({ ...linked, native: true }, 'host', '/private').link.mode, 'native')
 
   for (const value of [undefined, false, 'true', 1]) {
     assert.throws(
-      () => parseLink({ ...linked, native: value }, 'host', '/private', 'native'),
+      () => parseLink({ ...linked, native: value }, 'host', '/private'),
       /did not confirm a native board/,
     )
   }
-
-  assert.throws(
-    () => parseLink({ ...linked, native: true }, 'host', '/private', 'legacy'),
-    /linked a native board/,
-  )
 })
 
 // A scripted CLI that reports each released failure shape, quoting private content in its
@@ -293,7 +281,7 @@ test('the CLI adapter passes native argv and classifies every edit failure', asy
     '--native',
     '--json',
   ])
-  assert.equal(parseLink(linked, 'host', endpoint.binding, 'native').link.mode, 'native')
+  assert.equal(parseLink(linked, 'host', endpoint.binding).link.mode, 'native')
   const scene = await endpoint.run('scene', [], signal)
   assert.deepEqual(scene.args, ['--binding', endpoint.binding, '--json'])
   const file = join(root, 'edit file.json')
@@ -414,8 +402,11 @@ test('a new board is native: scene, atomic edit and the unknown-outcome retry ru
     [false, true, true, false, true, true, false, true, true, false, false, true],
   )
   assert.equal(JSON.parse(text(0)).mode, 'native')
-  assert.match(text(1), /native board: use scene and edit; it has no snapshot, preview or publish/)
-  assert.match(text(2), /native board/)
+
+  for (const index of [1, 2]) {
+    assert.match(text(index), /Validation failed for tool "whiteboard"/)
+  }
+
   assert.equal(JSON.parse(text(3)).scene_path, '/private/scene.json')
   assert.match(text(5), /previous edit outcome is unknown\. Resend that identical file/)
   assert.equal(JSON.parse(text(6)).result, 'written')
@@ -439,17 +430,13 @@ test('a new board is native: scene, atomic edit and the unknown-outcome retry ru
   )
 })
 
-test('an existing legacy session keeps its board, mode and stage tools unchanged', async (t) => {
+test('obsolete or malformed links cannot authorize restore, start or attach', async (t) => {
   const { root, base } = await fixture()
   const board = new FixtureBoard()
   const clock = new ManualClock()
-  const actions: Record<string, string>[] = [
-    { action: 'scene' },
-    { action: 'edit', file: 'scene.json' },
-    { action: 'preview', file: 'scene.json' },
-    { action: 'publish', file: 'scene.json' },
-  ]
-  let step = 0
+  board.binding = join(base, 'existing-binding.json')
+  await writeFile(board.binding, 'private', { mode: 0o600 })
+  let seeded: Record<string, unknown> = {}
   const { session, runtime } = await captureSession(
     root,
     base,
@@ -457,27 +444,18 @@ test('an existing legacy session keeps its board, mode and stage tools unchanged
       (pi) => {
         registerWhiteboard(pi, board.open, clock)
 
-        // A link recorded before native boards existed: no mode field.
         pi.registerCommand('seed_old_link', {
           description: 'test only',
           handler: async (_args, ctx) => {
             pi.appendEntry('pi-whiteboard-link', {
               owner: ctx.sessionManager.getSessionId(),
-              session: 'board-1',
+              ...seeded,
             })
           },
         })
       },
     ],
-    async (context) => {
-      if (!JSON.stringify(context.messages).includes('Draw on the legacy board')) {
-        return done
-      }
-
-      const args = actions[step++]
-      const call = { type: 'toolCall' as const, id: String(step), name: 'whiteboard' }
-      return args ? [{ ...call, arguments: args }] : done
-    },
+    async () => done,
   )
   t.after(async () => {
     await session.dispose()
@@ -489,44 +467,33 @@ test('an existing legacy session keeps its board, mode and stage tools unchanged
   ui.select = async () => 'Start or reopen'
   await session.bindExtensions({ mode: 'tui', uiContext: ui })
   await session.prompt('Before the board')
-  await session.prompt('/seed_old_link')
-  await session.reload()
-  assert.equal(clock.delay, 2000, 'The saved legacy link resumes listening')
-  assert.equal(board.calls.length, 0, 'Restoring never relinks')
 
-  // An explicit native request is refused before the CLI; the default keeps legacy.
-  await session.prompt('/start_whiteboard native')
-  assert.equal(board.calls.length, 0)
-  assert.match(notices.at(-1)!, /whiteboard is legacy and stays legacy/)
-  await session.prompt('/start_whiteboard bogus')
-  assert.match(notices.at(-1)!, /Usage: \/start_whiteboard \[native\|legacy\]/)
-  await session.prompt('/start_whiteboard')
-  assert.deepEqual(board.calls, [{ command: 'link', args: [] }])
-  assert.deepEqual(linkEntries(session).at(-1), {
-    owner: session.sessionManager.getSessionId(),
-    session: 'board-1',
-    mode: 'legacy',
-  })
-  await session.prompt('Draw on the legacy board')
-  const results = session.messages.filter((m) => m.role === 'toolResult')
-  assert.deepEqual(
-    results.map((m) => m.isError),
-    [true, true, false, false],
-  )
-  assert.match(JSON.stringify(results[0]?.content), /legacy board: use snapshot, preview/)
-  assert.deepEqual(
-    board.calls.map((c) => c.command).filter((c) => c !== 'poll'),
-    ['link', 'preview', 'publish'],
-  )
-
-  // Detaching keeps the recorded mode; a later start still refuses native.
-  await session.prompt('/stop_whiteboard')
-  await session.prompt('/start_whiteboard --native')
-  assert.match(notices.at(-1)!, /stays legacy/)
-  assert.equal(board.calls.filter((c) => c.command === 'link').length, 1)
+  for (const record of [
+    { session: 'board-1' },
+    { session: 'board-1', mode: 'legacy' },
+    { session: 'board-1', mode: 'unknown' },
+    { session: {}, mode: 'native' },
+    { session: 'board-1', mode: 'native', picked: true },
+    { session: 'board-1', mode: 'native', picked: 'yes' },
+  ]) {
+    seeded = record
+    await session.prompt('/seed_old_link')
+    await session.reload()
+    assert.equal(clock.delay, undefined)
+    const entries = linkEntries(session)
+    await session.prompt('/start_whiteboard native')
+    assert.match(notices.at(-1)!, /invalid whiteboard link/)
+    await session.prompt('/start_whiteboard')
+    assert.deepEqual(linkEntries(session), entries)
+    await session.prompt('/stop_whiteboard')
+    await session.prompt('/start_whiteboard --native')
+    assert.match(notices.at(-1)!, /invalid whiteboard link/)
+    assert.deepEqual(board.calls, [])
+    assert.equal(await readFile(board.binding, 'utf8'), 'private')
+  }
 })
 
-test('a legacy request never relabels a binding that has no recorded mode', async (t) => {
+test('an unrecorded binding is never retried without native confirmation', async (t) => {
   const { root, base } = await fixture()
   const board = new FixtureBoard()
   board.binding = join(base, 'existing-binding.json')
@@ -549,9 +516,15 @@ test('a legacy request never relabels a binding that has no recorded mode', asyn
   await session.prompt('Before the board')
   await session.prompt('/start_whiteboard legacy')
   assert.equal(board.calls.length, 0)
-  assert.match(notices.at(-1)!, /no recorded mode/)
+  assert.match(notices.at(-1)!, /Usage: \/start_whiteboard \[native\]/)
 
-  // A native request is safe: the CLI refuses a legacy binding rather than converting it.
+  // Only the CLI can validate an opaque binding. Its refusal is final.
+  board.before = async () => {
+    throw new BoardCommandFailed('This board is not native.', true)
+  }
   await session.prompt('/start_whiteboard')
+  assert.match(notices.at(-1)!, /not native/)
   assert.deepEqual(board.calls, [{ command: 'link', args: ['--native'] }])
+  assert.deepEqual(linkEntries(session), [])
+  assert.equal(await readFile(board.binding, 'utf8'), 'private')
 })

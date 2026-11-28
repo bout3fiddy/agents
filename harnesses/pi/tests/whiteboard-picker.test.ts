@@ -40,8 +40,12 @@ fs.writeFileSync('plan.json', JSON.stringify(plan))
 if (!step) process.exit(99)
 const out = args.indexOf('--out')
 if (out !== -1 && step.status === 'success' && !step.missing) {
-  fs.writeFileSync(args[out + 1], 'private-marker', { mode: 0o600, flag: 'wx' })
-  if (args[0] === 'whiteboard-link') step.binding_file = args[out + 1]
+  const path = args[out + 1]
+  const link = args[0] === 'whiteboard-link'
+  if (!link || !fs.existsSync(path)) {
+    fs.writeFileSync(path, 'private-marker', { mode: 0o600, flag: 'wx' })
+  }
+  if (link) step.binding_file = path
 }
 if (step.dropReply) process.exit(1)
 delete step.missing
@@ -198,6 +202,52 @@ test('cancel or unfinished delivery keeps the old binding, link and listener', a
   await h.clock.tick()
   assert.equal((await h.calls())[0]![2], h.endpoint.binding)
   assert.notEqual(h.endpoint.binding, oldBinding)
+})
+
+test('reopen after detach requires the exact picked ID', async (t) => {
+  const h = await harness(t)
+  await h.plan(list, inspect(), attached)
+  await h.pick(true)
+  await h.session.prompt('/stop_whiteboard')
+  await h.session.reload()
+  assert.equal(h.clock.delay, undefined)
+  const entries = h.links()
+  const reply = {
+    owner: h.owner,
+    protocol: 4,
+    native: true,
+    draw_url: 'http://local/draw',
+    stage_url: 'http://local/stage',
+  }
+
+  for (const id of [other, target]) {
+    await h.plan(success('linked', { ...reply, session: id }))
+    await h.session.prompt('/start_whiteboard native')
+    assert.deepEqual(await h.calls(), [
+      [
+        'whiteboard-link',
+        '--owner',
+        h.owner,
+        '--out',
+        h.endpoint.binding,
+        '--protocol',
+        '4',
+        '--native',
+        '--json',
+      ],
+    ])
+
+    if (id !== target) {
+      assert.match(h.notices.at(-1)!, /did not match/)
+      assert.deepEqual(h.links(), entries)
+      assert.equal(h.clock.delay, undefined)
+    }
+  }
+
+  assert.equal(h.links().length, entries.length + 1)
+  await h.plan(polled(h.owner, target))
+  await h.clock.tick()
+  assert.equal((await h.calls())[0]![2], h.endpoint.binding)
 })
 
 test('a stale attach requires consent to displace the winner', async (t) => {

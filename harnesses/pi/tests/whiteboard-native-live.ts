@@ -145,7 +145,7 @@ async function nativeJourney() {
   const owner = 'native-live-a'
   const endpoint = await openBoardEndpoint(project, owner)
   const link = async () =>
-    parseLink(await endpoint.run('link', ['--native'], signal), owner, endpoint.binding, 'native')
+    parseLink(await endpoint.run('link', ['--native'], signal), owner, endpoint.binding)
   const { link: board, draw } = await link()
   assert.deepEqual((await link()).link, board, 'A native relink reopens the same board')
   assert.equal(parsePoll(await endpoint.run('poll', [], signal), board).mode, 'native')
@@ -428,7 +428,8 @@ async function nativeSession() {
     [false, true, false, false, false],
   )
   assert.equal(JSON.parse(results[0]!.text).mode, 'native')
-  assert.match(results[1]!.text, /native board: use scene and edit/)
+  assert.match(results[1]!.text, /Validation failed for tool "whiteboard"/)
+  assert.match(results[1]!.text, /"action": "snapshot"/)
   const [first, retry] = [JSON.parse(results[3]!.text), JSON.parse(results[4]!.text)]
   assert.deepEqual([first.code, retry.code], ['edit_written', 'edit_replayed'])
   assert.deepEqual(retry.minted, first.minted)
@@ -486,15 +487,25 @@ async function resumeNative(native: Awaited<ReturnType<typeof nativeJourney>>) {
     await endpoint.run('link', ['--native'], signal),
     owner,
     endpoint.binding,
-    'native',
   )
   assert.ok(reopened.draw === native.draw, 'The same iPad URL still opens the board')
   const status = parsePoll(await endpoint.run('poll', [], signal), reopened.link)
   assert.deepEqual(status.events, [], 'The new owner finished the paired request')
 }
 
+// The CLI owns the opaque binding format. A private but unreadable binding is not an invitation
+// to create another board, convert the data or issue fresh credentials over the original file.
+async function rejectMalformedBinding() {
+  const endpoint = await openBoardEndpoint(project, 'invalid-binding')
+  const original = Buffer.from('{truncated')
+  await writeFile(endpoint.binding, original, { mode: 0o600, flag: 'wx' })
+  await assert.rejects(endpoint.run('link', ['--native'], signal), BoardCommandFailed)
+  assert.ok((await readFile(endpoint.binding)).equals(original), 'Binding bytes must not change')
+}
+
 try {
   await daemon('start')
+  await rejectMalformedBinding()
   const native = await nativeJourney()
   await nativeSession()
   await resumeNative(native)

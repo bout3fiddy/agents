@@ -34,7 +34,7 @@ test('SDK delivers complete FIFO batches within both budgets across reload', asy
   await session.prompt('/start_whiteboard')
   const note = ' \t{"authorization":"example"}\r\nCafe\u0301 🦦 \n '
 
-  // Private chats, explicit and legacy sketch requests share one FIFO journal.
+  // Private chats and sketch requests (explicit or implicit) share one FIFO journal.
   for (let i = 0; i < 64; i++) {
     const text = i < 5 ? '🦦'.repeat(4000) : i % 2 ? note : undefined
     const include_sketch = text === undefined ? undefined : i % 3 === 0 ? false : i % 3 === 1

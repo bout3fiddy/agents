@@ -40,14 +40,13 @@ export class ManualClock implements BoardClock {
   }
 }
 
-/** A journal row as the board stores it: include_sketch is absent on a legacy sketch request. */
+/** A journal row as the board stores it: an omitted include_sketch shares the sketch. */
 export type BoardRow = Omit<BoardEvent, 'include_sketch'> & { include_sketch?: boolean }
 
 export class FixtureBoard {
   binding = '/private/fixture.json'
   session = 'board-1'
   events: BoardRow[] = []
-  resting: Record<string, string> = { layout: 'grid' }
   calls: { command: BoardCommand; args: string[] }[] = []
   before?: (command: BoardCommand, args: string[], signal: AbortSignal) => Promise<void>
 
@@ -121,39 +120,7 @@ export class FixtureBoard {
         return base
       }
 
-      if (command === 'snapshot') {
-        return {
-          ...base,
-          snapshot: 'snap-1',
-          base_revision: 0,
-          prompt: 'Untrusted sketch',
-          image_path: '/png',
-          records_path: '/records',
-          strokes_path: '/strokes',
-          scene_path: '/scene',
-        }
-      }
-
-      // Like the protocol 4 CLI, every preview names its view and completes omitted controls
-      // with resting values. --state, even {}, selects the selected view.
-      if (command === 'preview') {
-        const state = args.indexOf('--state')
-        const selected = state < 0 ? {} : JSON.parse(args[state + 1]!)
-        return {
-          ...base,
-          image_path: '/preview',
-          records_hash: 'records-1',
-          shapes_count: 1,
-          view: state < 0 ? 'rest' : 'selected',
-          state: { ...this.resting, ...selected },
-          states_count: 2,
-          published: false,
-        }
-      }
-
-      if (command === 'publish') {
-        return { ...base, revision: 1, records_hash: 'records-1' }
-      }
+      assert.equal(command, 'poll')
 
       return {
         ...base,

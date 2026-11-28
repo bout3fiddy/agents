@@ -56,18 +56,17 @@ export class BoardUpgradeRequired extends Error {
     this.versions = versions
   }
 }
-export type BoardCommand =
-  | 'link'
-  | 'poll'
-  | 'ack'
-  | 'snapshot'
-  | 'preview'
-  | 'publish'
-  | 'scene'
-  | 'edit'
-  | 'session-list'
-  | 'inspect'
-  | 'attach'
+const commands = [
+  'link',
+  'poll',
+  'ack',
+  'scene',
+  'edit',
+  'session-list',
+  'inspect',
+  'attach',
+] as const
+export type BoardCommand = (typeof commands)[number]
 export type BoardReply = Record<string, unknown>
 export interface BoardEndpoint {
   binding: string
@@ -156,10 +155,10 @@ async function checkBinding(path: string, allowMissing: boolean) {
   }
 }
 
-// The snapshot schema is extensible, but must never expose binding credentials.
+// Even nested scene and edit reply fields must never expose binding credentials.
 function publicField(key: string, value: unknown) {
   if (/token|credential|password|secret|authorization|binding_file/i.test(key)) {
-    throw new Error('Unsafe whiteboard snapshot')
+    throw new Error('Unsafe whiteboard reply')
   }
 
   return value
@@ -215,15 +214,6 @@ const hints: Record<string, string> = {
   binding_exists: 'The output binding already exists. Choose the board again.',
   not_authorized: 'This binding no longer controls the board.',
   stage_closed: 'Reopen the Mac stage with /start_whiteboard.',
-  revision_conflict: 'The agent print changed. Take a fresh snapshot.',
-  sketch_changed: 'The sketch changed. Take a fresh snapshot.',
-  session_mismatch: 'The scene names another board. Take a fresh snapshot.',
-  invalid_scene: 'The scene is invalid. Check it against the snapshot schema.',
-  scene_too_large: 'The scene file is over the size limit.',
-  scene_unreadable: 'The scene file is not a readable regular file.',
-  preview_not_ready: 'The Mac stage did not draw the draft in time. Preview again.',
-  image_not_ready: 'The Mac stage did not render in time. Try again.',
-  sketch_busy: 'The sketch kept changing. Try again.',
 }
 
 function genericHint(command: BoardCommand) {
@@ -323,7 +313,7 @@ async function installAttached(
 }
 
 // Replies that name artifacts must never carry binding credentials.
-const guardedReplies: BoardCommand[] = ['snapshot', 'scene', 'edit']
+const guardedReplies: BoardCommand[] = ['scene', 'edit']
 
 // Never attach stdout, stderr, argv or the underlying execFile error to a model-visible error.
 export async function openBoardEndpoint(
@@ -368,11 +358,10 @@ export async function openBoardEndpoint(
     const link = command === 'link'
     const verb = command === 'session-list' ? command : 'whiteboard-' + command
 
-    // A preview waits for the Mac stage to draw the draft.
     const options = {
       cwd,
       signal,
-      timeout: command === 'poll' ? 1500 : command === 'preview' ? 40000 : 15000,
+      timeout: command === 'poll' ? 1500 : 15000,
       maxBuffer: (command === 'poll' ? 2 : 1) * 1024 * 1024,
       killSignal: 'SIGKILL' as const,
       encoding: 'utf8' as const,
@@ -422,6 +411,10 @@ export async function openBoardEndpoint(
   return {
     binding,
     async run(command, args, signal) {
+      if (!commands.includes(command)) {
+        throw new Error('Unsupported whiteboard command')
+      }
+
       if (command === 'session-list') {
         return invoke(command, [], signal)
       }
@@ -443,6 +436,11 @@ export async function openBoardEndpoint(
       }
 
       const link = command === 'link'
+
+      if (link) {
+        invariant(args.length === 1 && args[0] === '--native', 'Only native links may be opened')
+      }
+
       await checkBinding(binding, link && !target)
       const argv = link ? ['--owner', owner, '--out', binding] : ['--binding', binding]
 
