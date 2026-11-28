@@ -68,10 +68,10 @@ that peer, prioritizing an exact job reference. Equal matches use stable session
 one live conversation, Pi shows it there. If several are open and none match, or nobody is there,
 the job runs in the background. The shared inbox shows a quiet count; nobody has to claim the work.
 
-- Press **Alt+I** (or use **`/incoming`**) and select a request to see why it appeared, where it
-  runs, its phase, round and recorded checks. **Expand row** keeps details visible while you work.
-  The widget shows up to four rows. The inbox includes earlier retained requests, even those that
-  finished before you opened it.
+- Type `/incoming` to open the project inbox. **Alt+I** is an optional shortcut. Select a request to
+  see why it appeared, where it runs, its phase, round and recorded checks. Choose **Expand row** to
+  keep details visible while you work. The widget shows up to four rows. The inbox includes earlier
+  retained requests, even those that finished before you opened it.
 - Choose **Follow here** for background work, or **Move here** to redirect a subscription. Closing
   or reopening a conversation does not restart a job. A linked conversation that is closed keeps its
   subscription; another destination conversation can still inspect it or move it. If somebody moved

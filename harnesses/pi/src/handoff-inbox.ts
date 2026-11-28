@@ -162,7 +162,7 @@ export class IncomingConversation {
     })
 
     if (total) {
-      lines.push(`Project inbox · ${total} · Alt+I for details`)
+      lines.push(`Project inbox · ${total} · /incoming for details`)
     }
 
     const display = lines.join('\n')

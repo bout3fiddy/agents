@@ -76,6 +76,7 @@ test('a live destination sees a running job owned by a separate receiver', async
       },
     })
     assert.match(rows.flat().join('\n'), /catalog.*j1.*Validate ISBN.*running/)
+    assert.equal(rows.at(-1)?.at(-1), 'Project inbox · 1 · /incoming for details')
     await session.prompt('How is that incoming job doing?')
     assert.match(status, /Validate ISBN/)
     assert.match(status, /running/)
