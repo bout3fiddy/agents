@@ -486,6 +486,7 @@ test('an existing legacy session keeps its board, mode and stage tools unchanged
   })
   const notices: string[] = []
   const ui = { notify: (message: string) => notices.push(message) } as unknown as ExtensionUIContext
+  ui.select = async () => 'Start or reopen'
   await session.bindExtensions({ mode: 'tui', uiContext: ui })
   await session.prompt('Before the board')
   await session.prompt('/seed_old_link')
@@ -543,6 +544,7 @@ test('a legacy request never relabels a binding that has no recorded mode', asyn
   })
   const notices: string[] = []
   const ui = { notify: (message: string) => notices.push(message) } as unknown as ExtensionUIContext
+  ui.select = async () => 'Start or reopen'
   await session.bindExtensions({ mode: 'tui', uiContext: ui })
   await session.prompt('Before the board')
   await session.prompt('/start_whiteboard legacy')

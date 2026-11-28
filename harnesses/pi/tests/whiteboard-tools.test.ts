@@ -108,7 +108,10 @@ test('command backoff is private, reports once and recovers without a model turn
     await rm(base, { recursive: true, force: true })
   })
   const notices: string[] = []
-  const ui = { notify: (message: string) => notices.push(message) } as unknown as ExtensionUIContext
+  const ui = {
+    select: async () => 'Start or reopen',
+    notify: (message: string) => notices.push(message),
+  } as unknown as ExtensionUIContext
   await session.bindExtensions({ mode: 'tui', uiContext: ui })
 
   // Even concurrent slash commands share the same outstanding link operation.

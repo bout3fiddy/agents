@@ -11,7 +11,18 @@ private; never inspect or paste their contents.
 
 ## Native and legacy boards
 
-`/start_whiteboard` links a new board as native (`whiteboard-link --native`);
+In the terminal, `/start_whiteboard` → **Choose existing** lists shared boards without starting the
+board daemon. Select by ID even when names match. The daemon inspects native boards only. Confirm
+any board this session will leave and any owner it will displace. Cancelling before attach changes
+nothing. The drawing, history, queued requests and iPad pairing stay on the selected board. Finish
+any in-flight delivery with its owning host before switching; there is no force option.
+
+If the assignment changes, or the reply or private binding is lost, pih inspects the same ID again
+and asks about the current consequences. It tries at most twice. If still unresolved, choose the
+same ID again rather than starting a new board. Credentials never enter the session record.
+
+**Start or reopen** (also the noninteractive default) links a new board as native. Explicit
+`/start_whiteboard native` bypasses the menu and runs `whiteboard-link --native`;
 `/start_whiteboard legacy` links a new legacy board. pih records the mode with the link in the
 session. An existing board keeps its mode: a link recorded before native boards existed is legacy,
 reload reattaches without relinking, and a start naming the other mode is refused before the CLI
@@ -41,10 +52,12 @@ fresh scene read. pih never rebases or retries an edit itself. Snapshot, preview
 publish belong to legacy boards; scene and edit are refused on them, and the reverse.
 
 The host-run check `native-board-disposable-cli` runs `tests/whiteboard-native-live.ts` against an
-expendable copy of the released CLI with a private HOME, TMPDIR, BOARD_DATA_DIR and daemon on
-port 0. It links, reads, writes, replays, edits in place and conflicts on a native board; links a
-legacy board, checks its binding is unchanged and that native link, scene and edit are refused; then
-runs both modes through a Pi session. It stops only its own daemon.
+expendable copy of the attach-capable CLI (`PI_WHITEBOARD_BIN`) with a private HOME, TMPDIR and
+BOARD_DATA_DIR. It starts its own daemon on a free port, exercises native link, scene, edit, replay
+and conflict handling, pairs a disposable client, and races two contenders for the same board. A
+real Pi session then uses the picker to take over from the winner. The same client sends a note
+without pairing again and reads the new session’s answer. The check also verifies the drawing hash
+and loss of both displaced owners’ authority. It stops only its own daemon.
 
 ## One canvas
 
@@ -155,6 +168,10 @@ To check delivery end to end:
    `/start_whiteboard` and verify recovery. Fork or start a new session: no access without a start.
 5. Run `/stop_whiteboard` and queue another request. Confirm the board remains available and this
    session does not wake. Restart in the owning session and inspect the outstanding request.
+6. On a disposable **native** board, finish the last delivery and leave the iPad paired. In a new
+   pih session choose the board by ID and confirm the former owner. Without scanning again, send
+   another note from the iPad. Confirm only the new session receives it and the drawing and earlier
+   chat are still visible. The former session must no longer be able to read or edit the board.
 
 The fast SDK checks use a capture provider, manual clock and replaceable CLI. Replay a recovery
 schedule from `harnesses/pi`:

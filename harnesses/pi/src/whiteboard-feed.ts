@@ -151,6 +151,7 @@ export class BoardFeed {
   private nextWake = -Infinity
   private seen = new Set<string>()
   private acting = false
+  private paused = false
   private receiving?: Promise<void>
   private retryAfter?: string
 
@@ -247,7 +248,7 @@ export class BoardFeed {
     this.current()
     const time = this.clock.now()
 
-    if (!this.events.length || time < this.nextWake || ctx.hasPendingMessages()) {
+    if (this.paused || !this.events.length || time < this.nextWake || ctx.hasPendingMessages()) {
       return
     }
 
@@ -322,6 +323,11 @@ export class BoardFeed {
         return
       }
 
+      if (this.paused) {
+        this.schedule()
+        return
+      }
+
       let polled = false
 
       try {
@@ -375,12 +381,32 @@ export class BoardFeed {
     })
   }
 
+  // No old-board actions or cached wakes may cross an assignment change. The timer stays owned
+  // by this generation on a refusal and its next poll must authenticate before delivering again.
+  pause() {
+    this.current()
+
+    if (!this.ctx.isIdle() || this.acting || this.flight || this.receiving || this.paused) {
+      throw new Error('Whiteboard listener is busy. Choose the board again when idle.')
+    }
+
+    this.events = []
+    this.paused = true
+    return () => {
+      this.paused = false
+    }
+  }
+
   stop() {
     this.cancelTimer?.()
   }
 
   async action(input: BoardInput, cancel?: AbortSignal) {
     this.current()
+
+    if (this.paused) {
+      throw new Error('Whiteboard attach in progress')
+    }
 
     if (this.acting) {
       throw new Error('A whiteboard tool action is already in progress')
