@@ -29,6 +29,7 @@ Follow the repository [Tiger Style](../../TIGER_STYLE.md).
 | Whiteboard                            | `src/whiteboard*.ts`                    |
 | Workers viewer                        | `src/workers-*.ts`                      |
 | Sidebar and notice cards              | `src/sidebar*.ts`                       |
+| Transcript and composer layout        | `src/transcript-layout.ts`              |
 
 ## Rules for changes
 

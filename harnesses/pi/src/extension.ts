@@ -20,6 +20,7 @@ import registerSteering from './steering.ts'
 import { furnishTigerStyle } from './tiger-style.ts'
 import { registerTiming } from './timing.ts'
 import { registerTraces } from './traces.ts'
+import { registerTranscriptLayout } from './transcript-layout.ts'
 import { registerWhiteboard } from './whiteboard.ts'
 import { registerWorkers } from './workers-command.ts'
 import { registerWorkshopContext } from './workshop-context.ts'
@@ -71,6 +72,7 @@ function register(pi: ExtensionAPI, options: HarnessOptions): void {
   registerJobs(pi, options.jobs, decidingBuild)
   registerShellActivity(pi)
   registerActivityCaption(pi)
+  registerTranscriptLayout(pi)
   const canLeaveSession = registerSteering(pi)
 
   // Another extension may quit during session_start, before this receipt is recorded.

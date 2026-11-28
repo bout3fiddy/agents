@@ -8,6 +8,7 @@ import { HandoffStore } from '../src/handoff-store.ts'
 import { jobStore } from '../src/job-tools.ts'
 import { SidebarModel } from '../src/sidebar-model.ts'
 import { chatColumns, railLimits, sidebarColumns } from '../src/sidebar-ui.ts'
+import { userMarker } from '../src/transcript-layout.ts'
 import { captureSession } from './session-support.ts'
 import { fixture } from './support.ts'
 import { interactive, locate, VirtualTerminal, type Screen } from './terminal-support.ts'
@@ -214,6 +215,12 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, asyn
   )
   assert.ok(chat(view).includes('Pi harness'), view.text)
 
+  // The footer names each open job's state in the rail's words, never the worker trace, and
+  // the chat beside the rail keeps the conversation's text column.
+  assert.ok(traceFree(view.text), view.text)
+  assert.match(chat(view), /Jobs · j\d+ (Working|Checking|Delivering)/)
+  assert.match(chat(view), /^ {3}Noted\./m)
+
   // Friendly inline cards replace raw guidance; the dispatcher still receives it.
   assert.ok(!view.text.includes('[pi-project-result]'), view.text)
   assert.ok(!view.text.includes('[pi-job-outcome]'), view.text)
@@ -301,7 +308,7 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, asyn
   await ui.until('focused again', (v) => rail(v).includes('Esc editor'))
   terminal.type('h')
   view = await ui.until('typing returns to editor', (v) => rail(v).includes('/sidebar to'))
-  assert.match(chat(view), /^h\s*$/m)
+  assert.match(chat(view), new RegExp(`^ ${userMarker} h\\s*$`, 'm'))
   terminal.key('\x7f')
 
   // The /workers panel entry point opens the Workers tab; /sidebar hide and show toggle it.

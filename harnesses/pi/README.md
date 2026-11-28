@@ -193,6 +193,25 @@ JSON. Blockers still show the condition for resuming work.
 
 Exercise the terminal view with `uv run --with pexpect --with pyte scripts/check-shell-terminal.py`.
 
+## Conversation layout
+
+Transcript and composer text share one column, three cells from the chat's left edge: a one-cell
+margin, then a two-cell speaker gutter. A user turn shows `›` in its gutter, and the theme's user
+background runs under the gutter too. Assistant prose and tool rows keep an empty, neutral gutter.
+Wrapped rows hang under the text. The composer shows the same `›` on its first row and, at the
+default editor padding, wraps a draft at the same width as the sent turn. One blank row separates
+blocks when the speaker changes. Consecutive tool rows form a group with no blank rows, and clicking
+a row or pressing Ctrl+O still opens its details. Each block is drawn by Pi's own renderer at the
+narrower width and then only prefixed, so code, tables, diffs, images and ANSI styling are not
+re-wrapped. With `NO_COLOR` set the harness adds no colour; `›` is the cue. A chat narrower than 24
+columns uses Pi's own layout. Prose has no separate width limit: Pi renders a whole message at one
+width, so narrowing prose would also narrow its code and tables.
+
+Pi offers no message-layout hook, so `src/transcript-layout.ts` decorates its chat container and the
+editor's container on the running renderer and restores them at shutdown.
+`tests/transcript-layout.test.ts` fails if a Pi update moves either one. The footer's `Jobs` line
+uses the sidebar's state words, such as `j12 Checking`, rather than the worker's latest step.
+
 ## Install and run
 
 Requires macOS, `sandbox-exec`, Node 22.19+, Python 3.10+, and Claude Code with `--setting-sources`,

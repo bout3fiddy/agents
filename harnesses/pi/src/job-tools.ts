@@ -33,12 +33,13 @@ import {
   type JobEvent,
   type JobSpec,
 } from './job-store.ts'
+import { invariant } from './invariant.ts'
 import { validateWriteScope } from './paths.ts'
 import { readJson, StateStore } from './state.ts'
 import { sweepTemporary } from './temp.ts'
 import type { LiveWorkerInfo, LiveWorkerState } from './worker-live.ts'
 import { WorkerMailbox } from './worker-mailbox.ts'
-import { jobOutcomeType } from './sidebar-notices.ts'
+import { describeJob, jobOutcomeType } from './sidebar-notices.ts'
 
 export const outcomeType = jobOutcomeType
 const openType = 'pi-open-jobs'
@@ -211,6 +212,16 @@ async function activeWorker(job: Job): Promise<string | undefined> {
 // A transcript can outlive a version of the database and its event sequence.
 const eventKey = (event: JobEvent) => `${event.job}:${event.id}`
 
+/**
+ * A job in the footer, in the sidebar's words: `j12 Checking`, never the worker's trace phase
+ * such as `implementer: project_edit`.
+ */
+export function footerJob(job: Job): string {
+  const { state } = describeJob(jobView(job), '')
+  invariant(state.length > 0 && !state.includes(':'), 'A footer state never carries a trace')
+  return `${jobLabel(job)} ${state}`
+}
+
 function outcomeMessage(jobs: Job[], events: JobEvent[]) {
   return {
     type: 'custom_message' as const,
@@ -292,7 +303,7 @@ class JobFeed {
     const active = store
       .list({ session, open: true })
       .filter((job) => job.status !== 'needs_attention')
-      .map((job) => `${jobLabel(job)} ${job.phase}`)
+      .map(footerJob)
     ctx.ui.setStatus('pi-jobs', active.length ? 'Jobs · ' + active.join(' · ') : undefined)
     return fresh.length
       ? {
