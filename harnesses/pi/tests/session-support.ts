@@ -8,11 +8,11 @@ import {
   type ExtensionFactory,
   type CreateAgentSessionOptions,
 } from '@earendil-works/pi-coding-agent'
-import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream'
+import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
 import type { AssistantMessage, Context } from '@earendil-works/pi-ai'
 
 export function registerCapture(
-  runtime: ModelRuntime,
+  runtime: Pick<ModelRuntime, 'registerProvider'>,
   respond: (context: Context) => Promise<AssistantMessage['content']>,
   reasoning = false,
 ) {
@@ -32,7 +32,7 @@ export function registerCapture(
       },
     ],
     streamSimple(model, context) {
-      const stream = new AssistantMessageEventStream()
+      const stream = createAssistantMessageEventStream()
       const message: AssistantMessage = {
         role: 'assistant',
         api: model.api,

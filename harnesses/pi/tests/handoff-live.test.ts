@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -26,9 +27,13 @@ test(
     const source = join(base, 'source')
     const agentDir = join(base, 'agent')
     await mkdir(source)
-    const mail = HandoffStore.open(agentDir, true)!
-    mail.enroll(source, 'source')
-    t.after(() => mail.close())
+    await mkdir(agentDir)
+
+    for (const checkout of [root, source]) {
+      execFileSync('git', ['init', '-q', '--template=', checkout])
+    }
+
+    assert.equal(HandoffStore.open(agentDir), undefined)
     await writeFile(
       join(agentDir, 'settings.json'),
       JSON.stringify({
@@ -87,18 +92,24 @@ test(
         return reply('The value is maintained in src/value.js.')
       },
     )
+    await destination.session.bindExtensions({
+      mode: 'tui',
+      uiContext: {
+        ...destination.session.extensionRunner.getUIContext(),
+      },
+    })
     runtime = destination.runtime
     const local = destination.session.prompt('PRIVATE_BUSY_NOTE: hold this conversation open.')
     await busy.wait
-    mail.enroll(root, 'destination')
-    const listening = () =>
-      mail.list().some((p) => p.name === 'destination' && p.presence === 'live')
+    const mail = HandoffStore.open(agentDir)!
+    t.after(() => mail.close())
+    const listening = () => mail.list().some((p) => p.name === 'project' && p.presence === 'live')
 
     for (let tick = 0; !listening() && tick < 100; tick++) {
       await delay(20)
     }
 
-    assert.ok(listening(), 'enrollment attached the already-busy host without a second turn')
+    assert.ok(listening(), 'the already-busy interactive host is reachable without enrollment')
     const received = gate()
     const sender = await captureSession(
       source,
@@ -123,7 +134,7 @@ test(
 
         if (!ctx.messages.some((m) => m.role === 'toolResult')) {
           return script(
-            'text(await tools.project_send({destination:"destination",key:"ask",' +
+            'text(await tools.project_send({destination:"project",key:"ask",' +
               'intent:"discuss",brief:"Where is the value maintained?"}))',
           )
         }
@@ -133,6 +144,12 @@ test(
     )
 
     try {
+      await sender.session.bindExtensions({
+        mode: 'tui',
+        uiContext: {
+          ...sender.session.extensionRunner.getUIContext(),
+        },
+      })
       await sender.session.prompt('PRIVATE_SOURCE_NOTE: ask the other project.')
 
       await received.wait

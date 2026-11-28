@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { chmod, mkdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -54,6 +55,11 @@ for (const known of [false, true]) {
       async () => assert.fail('Discovery must not start a model'),
     )
     const list = session.getToolDefinition('project_list')!
+    await assert.rejects(
+      () => list.execute('probe', {}, undefined, undefined, { cwd: root } as ExtensionToolContext),
+      /originating interactive/,
+    )
+    await session.bindExtensions({ mode: 'tui', uiContext: noDialogs })
     const result = await list.execute('probe', {}, undefined, undefined, {
       cwd: root,
     } as ExtensionToolContext)
@@ -95,7 +101,7 @@ test('a host without the installed launcher reports unavailable rather than empt
 })
 
 test(
-  'first use: connect both checkouts in one editor, then discuss by alias without restarting',
+  'the configured harness checkout is known before its receiver opens',
   {
     timeout: 10000,
   },
@@ -103,6 +109,13 @@ test(
     const { base, root, agentDir, host } = await projectHosts(t)
     const agents = join(base, 'agents')
     await mkdir(join(agents, 'harnesses', 'pi'), { recursive: true })
+
+    for (const checkout of [root, agents]) {
+      execFileSync('git', ['init', '-q', '--template=', checkout])
+    }
+
+    const sourcePath = join(await realpath(agents), 'harnesses', 'pi') + '/'
+    await writeFile(join(agentDir, 'harness-install.json'), JSON.stringify({ source: sourcePath }))
     const settled = gate()
     const source = await host(
       root,
@@ -129,32 +142,21 @@ test(
             id: 'ask',
             arguments: {
               code:
-                'const list = await tools.project_list({}); text(list); ' +
-                'const p = list.projects.find(p => p.name === "agents"); ' +
-                'text(await tools.project_send({destination:p.name, key:"question", ' +
+                'text(await tools.project_send({destination:"agents", key:"question", ' +
                 'intent:"discuss", brief:"Which harness owns handoffs?"}))',
             },
           },
         ]
       },
     )
-    let action = 'Connect this checkout'
-    const ui = {
-      select: async () => action,
-      input: async (title: string) => (title.startsWith('Project alias') ? '' : agents),
-      confirm: async () => true,
-      notify: () => {},
-    } as unknown as ExtensionUIContext
-    await source.session.bindExtensions({ mode: 'tui', uiContext: ui })
-    await source.session.prompt('/projects')
-    action = 'Connect another checkout'
-    await source.session.prompt('/projects')
-    assert.deepEqual(
-      HandoffStore.discover(root, agentDir).projects.map((p) => [p.name, p.presence]),
-      [
-        ['agents', 'offline'],
-        ['project', 'live'],
-      ],
+    await source.session.bindExtensions({ mode: 'tui', uiContext: noDialogs })
+    const list = await source.session
+      .getToolDefinition('project_list')!
+      .execute('probe', {}, undefined, undefined, { cwd: root } as ExtensionToolContext)
+    assert.match(JSON.stringify(list.content), /agents/)
+    assert.equal(
+      HandoffStore.discover(root, agentDir).projects.find((p) => p.name === 'agents')?.presence,
+      'offline',
     )
     const destination = await host(
       agents,

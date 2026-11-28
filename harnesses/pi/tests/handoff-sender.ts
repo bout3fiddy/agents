@@ -28,9 +28,7 @@ const { session, runtime } = await captureSession(
           name: 'codemode',
           id: 'send',
           arguments: {
-            code:
-              'text(await tools.project_list({})); ' +
-              `text(await tools.project_send(${JSON.stringify(args)}))`,
+            code: `text(await tools.project_send(${JSON.stringify(args)}))`,
           },
         },
       ]
@@ -42,6 +40,10 @@ const { session, runtime } = await captureSession(
 )
 
 try {
+  await session.bindExtensions({
+    mode: 'tui',
+    uiContext: { ...session.extensionRunner.getUIContext() },
+  })
   await session.prompt('UNRELATED_SOURCE_SENTINEL. Send the authorized fixture request.')
   const id = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/.exec(result)?.[0]
   assert.ok(id, result)

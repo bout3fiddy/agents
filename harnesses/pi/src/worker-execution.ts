@@ -62,7 +62,7 @@ export function trustRegistryPath(environment: NodeJS.ProcessEnv = process.env):
   return join(agentDirectory, 'harness-trust.json')
 }
 
-function validRegistry(value: unknown, path: string): TrustRegistry {
+export function validRegistry(value: unknown, path: string): TrustRegistry {
   const registry = value as Partial<TrustRegistry> | null
   const projects = registry?.projects
   const valid =

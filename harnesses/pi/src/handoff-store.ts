@@ -8,9 +8,17 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs'
-import { basename, dirname, join, relative, isAbsolute, sep } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+import {
+  exactCheckout,
+  safeAgentDirectory,
+  separateCheckout,
+  stableAddress,
+  type KnownCheckout,
+} from './handoff-known.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { invariant } from './invariant.ts'
+import { gitWorktreeRoot } from './tiger-style.ts'
 import { installPath } from './pi-host.ts'
 
 export const leaseMs = 30_000
@@ -41,9 +49,38 @@ export type Request = {
 }
 export type StartReceiver = (root: string, token: string) => number
 
-function contains(parent: string, path: string) {
-  const rel = relative(parent, path)
-  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+function projectName(p: Project) {
+  return p.name.startsWith('~') ? suggestedName(p.root) : p.name
+}
+
+function destinationRoute(routes: Project[], input: string) {
+  if (!input || input.length > 255 || input.includes('/') || input.includes('\\')) {
+    throw new Error('Use a project name or address, not a path')
+  }
+
+  const name = input.toLowerCase()
+  const alias = routes.some((p) => p.name === name && !p.name.startsWith('~'))
+  const matches = routes.filter((p) => {
+    if (name.startsWith('~')) {
+      return stableAddress(p) === name
+    }
+
+    if (alias) {
+      return projectName(p) === name
+    }
+
+    return suggestedName(p.root) === name || basename(p.root).toLowerCase() === name
+  })
+
+  if (matches.length > 1) {
+    throw new Error('Ambiguous project name. Use project_list and ask which checkout is meant.')
+  }
+
+  if (!matches[0]) {
+    throw new Error('Unknown project name in this installation')
+  }
+
+  return matches[0]
 }
 
 class CheckoutChanged extends Error {}
@@ -66,9 +103,17 @@ export function suggestedName(root: string) {
   return (/^[a-z]/.test(slug) ? slug : `project-${slug || 'root'}`).slice(0, 40)
 }
 
-function presence(p: Project, now: number) {
+function sameCheckout(p: Project, agent: string) {
+  if (p.name.startsWith('~')) {
+    return exactCheckout(p.root, agent)?.identity === p.identity
+  }
+
+  return separateCheckout(p.root, agent) && identity(p.root) === p.identity
+}
+
+function presence(p: Project, now: number, agent: string) {
   try {
-    if (identity(p.root) !== p.identity) {
+    if (!sameCheckout(p, agent)) {
       return 'stale'
     }
   } catch (error) {
@@ -130,6 +175,14 @@ export class HandoffStore {
 
   private static connect(agent: string, mode: 'read' | 'existing' | 'create', now: () => number) {
     const create = mode === 'create'
+
+    if (create) {
+      mkdirSync(agent, { recursive: true, mode: 0o700 })
+    } else if (!lstatSync(agent, { throwIfNoEntry: false })) {
+      return undefined
+    }
+
+    agent = safeAgentDirectory(agent)
     const dir = join(agent, 'handoffs-v1')
     const path = join(dir, 'mail.sqlite')
 
@@ -207,6 +260,33 @@ export class HandoffStore {
     }
   }
 
+  remember(candidates: KnownCheckout[]) {
+    this.atomic(() => {
+      const roots = new Set(this.routes().map((p) => p.root))
+      const insert = this.db.prepare('INSERT INTO projects(name,root,identity) VALUES(?,?,?)')
+
+      for (const candidate of candidates) {
+        const { root, identity: fingerprint } = candidate
+
+        // Never refresh the fingerprint of an existing route (including a stale one).
+        if (roots.has(root)) {
+          continue
+        }
+
+        if (!separateCheckout(root, this.agentDir) || identity(root) !== fingerprint) {
+          throw new Error('Unsafe or changed project candidate')
+        }
+
+        if (roots.size >= projectLimit) {
+          throw new Error('Project capacity reached')
+        }
+
+        insert.run(stableAddress(candidate), root, fingerprint)
+        roots.add(root)
+      }
+    })
+  }
+
   enroll(root: string, name: string, expectedIdentity?: string) {
     if (!namePattern.test(name)) {
       throw new Error('Use a short lowercase project name')
@@ -214,7 +294,7 @@ export class HandoffStore {
 
     root = expectedIdentity ? root : realpathSync(root)
 
-    if (contains(root, this.agentDir) || contains(this.agentDir, root)) {
+    if (!separateCheckout(root, this.agentDir)) {
       throw new Error('A project must be separate from the private agent directory')
     }
 
@@ -238,7 +318,16 @@ export class HandoffStore {
       }
 
       if (existing) {
-        throw new Error(`Checkout already connected as ${existing.name}`)
+        if (!existing.name.startsWith('~') || this.hasRequests(existing.name)) {
+          throw new Error(
+            `Checkout already connected as ${existing.name}; collect retained mail first`,
+          )
+        }
+
+        this.db
+          .prepare("UPDATE projects SET name=?, token='', ready=0 WHERE root=?")
+          .run(name, root)
+        return
       }
 
       if (routes.length >= projectLimit) {
@@ -278,7 +367,7 @@ export class HandoffStore {
     const p = this.db.prepare('SELECT * FROM projects WHERE root=?').get(root) as
       Project | undefined
 
-    if (p && p.identity !== identity(root)) {
+    if (p && !sameCheckout(p, this.agentDir)) {
       throw new Error('Enrolled checkout was replaced')
     }
 
@@ -299,9 +388,10 @@ export class HandoffStore {
 
   list() {
     return this.routes().map((p) => ({
-      name: p.name,
+      name: projectName(p),
+      address: stableAddress(p),
       root: p.root,
-      presence: presence(p, this.now()),
+      presence: presence(p, this.now(), this.agentDir),
     }))
   }
 
@@ -344,12 +434,13 @@ export class HandoffStore {
 
     return this.atomic(() => {
       const source = this.local(cwd)?.name
-      const p = this.db.prepare('SELECT * FROM projects WHERE name=?').get(dest) as
-        Project | undefined
+      const p = destinationRoute(this.routes(), dest)
 
-      if (!source || !p || source === dest) {
-        throw new Error('Two different enrolled projects required')
+      if (!source || source === p.name) {
+        throw new Error('Two different known projects required')
       }
+
+      dest = p.name
 
       const prior = this.db
         .prepare('SELECT * FROM requests WHERE source=? AND key=?')
@@ -369,8 +460,11 @@ export class HandoffStore {
         throw new Error('Mailbox full; forget collected terminal requests')
       }
 
-      if (identity(p.root) !== p.identity) {
-        throw new Error('Destination checkout was replaced')
+      if (
+        !sameCheckout(p, this.agentDir) ||
+        (p.name.startsWith('~') && gitWorktreeRoot(p.root) !== p.root)
+      ) {
+        throw new Error('Destination checkout was replaced or is unsafe')
       }
 
       const id = randomUUID()
@@ -485,7 +579,7 @@ export class HandoffStore {
         !owner ||
         owner.pid !== process.pid ||
         !live(owner, this.now()) ||
-        identity(owner.root) !== owner.identity
+        !sameCheckout(owner, this.agentDir)
       ) {
         throw new Error('Request lost its receiver before launch')
       }
@@ -542,7 +636,7 @@ export class HandoffStore {
     const state = offline && ['queued', 'handling'].includes(r.state) ? 'interrupted' : r.state
     return {
       id,
-      destination: r.dest,
+      destination: projectName(p),
       state,
       receiver: online ? (p.ready ? 'live' : 'starting') : 'offline',
       job: r.job || undefined,

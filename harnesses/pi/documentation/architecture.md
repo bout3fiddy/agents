@@ -84,8 +84,8 @@ seconds of silence becomes `needs_attention`, found by any session's next read o
 
 ## Cross-project handoffs
 
-[Project handoffs](project-handoffs.md) route between explicitly enrolled roots; they do not merge
-job databases. The installation-private SQLite mailbox holds aliases, fenced receiver leases,
+[Project handoffs](project-handoffs.md) route between known local checkouts; they do not merge job
+databases. The installation-private SQLite mailbox holds aliases, fenced receiver leases,
 idempotency keys and bounded briefs and replies. A receiver handles one brief in a fresh Pi
 orchestrator context. A build links the request to an ordinary destination job before its launch;
 the job store remains authoritative for checks and delivery. A replacement receiver collects a

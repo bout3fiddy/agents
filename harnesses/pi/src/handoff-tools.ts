@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto'
+import { lstatSync, realpathSync } from 'node:fs'
+import { dirname, join, sep } from 'node:path'
+import { exactCheckout, knownCheckouts, type KnownCheckout } from './handoff-known.ts'
+import { gitWorktreeRoot } from './tiger-style.ts'
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
 import { DeliveryLedger, liveSession } from './delivery.ts'
 import { structuredResult } from './file-tools.ts'
-import { capturePiHost } from './pi-host.ts'
-import { HandoffStore } from './handoff-store.ts'
+import { capturePiHost, installPath } from './pi-host.ts'
+import { HandoffStore, identity } from './handoff-store.ts'
 import { registerProjects } from './handoff-projects.ts'
 import { installedReceiver, Receiver } from './handoff-receiver.ts'
 import type { HandleRequest } from './handoff-session.ts'
@@ -18,7 +22,68 @@ export type HandoffOptions = {
 const readyType = 'pi-project-result'
 const outputSchema = Type.Object({}, { additionalProperties: true })
 
+function launchOrigin(launched: string, agentDir: string) {
+  const mail = HandoffStore.open(agentDir)
+
+  try {
+
+    // A pre-existing explicit address for this exact directory takes precedence over a parent.
+    const local = mail?.local(launched)
+
+    if (local && !local.name.startsWith('~')) {
+      return { root: local.root, identity: local.identity }
+    }
+  } finally {
+    mail?.close()
+  }
+
+  const top = gitWorktreeRoot(launched)
+  const root = top ? realpathSync(top) : launched
+
+  // Git configuration can point core.worktree elsewhere. Never advertise a different tree.
+  if (launched !== root && !launched.startsWith(root + sep)) {
+    throw new Error('The launch directory does not belong to the reported Git checkout')
+  }
+
+  // Check only ancestors of the launch directory. A nested .git marker cannot nominate its
+  // parent as a project. Do not enumerate siblings, sessions, or any directory contents.
+  let parent = launched
+
+  for (let depth = 0; parent !== root; depth++) {
+    if (depth >= 64 || lstatSync(join(parent, '.git'), { throwIfNoEntry: false })) {
+      throw new Error('Cannot verify the enclosing checkout of this launch directory')
+    }
+
+    parent = dirname(parent)
+  }
+
+  const candidate = top && exactCheckout(root, realpathSync(agentDir))
+
+  if (candidate) {
+    remember(agentDir, [candidate])
+    return candidate
+  }
+
+  return { root, identity: identity(root) }
+}
+
+function remember(agentDir: string, roots: KnownCheckout[]) {
+  if (!roots.length) {
+    return
+  }
+
+  const mail = HandoffStore.open(agentDir, true)!
+
+  try {
+    mail.remember(roots)
+  } finally {
+    mail.close()
+  }
+}
+
 export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
+  const agentDir = options?.agentDir ?? dirname(installPath())
+  let origin: KnownCheckout | undefined
   let receiver: Receiver | undefined
   let timer: NodeJS.Timeout | undefined
   const ledger = new DeliveryLedger()
@@ -37,9 +102,21 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
       throw new Error('Project discovery is unavailable outside an installed pih host')
     }
   }
-  const current = (cwd: string) => {
+  const sourceRoot = () => {
     requireHost()
 
+    if (!origin || origin.identity !== identity(origin.root)) {
+      throw new Error('Handoffs require the originating interactive pih checkout')
+    }
+
+    return origin.root
+  }
+  const discover = () => {
+    const root = sourceRoot()
+    remember(agentDir, knownCheckouts(agentDir))
+    return HandoffStore.discover(root, agentDir)
+  }
+  const current = (cwd: string) => {
     if (receiver && receiver.mail.local(cwd)?.name !== receiver.name) {
       void detach()
     }
@@ -47,7 +124,7 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
     receiver ??= connect(cwd)
 
     if (!receiver) {
-      throw new Error('This checkout is not connected for handoffs. Use /projects in pih.')
+      throw new Error('This source is not a known project checkout.')
     }
 
     return receiver
@@ -58,11 +135,10 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
     outputSchema,
     description:
       'Read known pih projects and receiver presence, even from a disconnected source (null). ' +
-      'Does not connect or wake anything. An error is not an empty list.',
+      'Use addresses to distinguish ambiguous names. Never starts a receiver.',
     parameters: Type.Object({}, { additionalProperties: false }),
-    async execute(_id, _args, _signal, _update, ctx) {
-      requireHost()
-      return structuredResult(HandoffStore.discover(ctx.cwd, options?.agentDir))
+    async execute() {
+      return structuredResult(discover())
     },
   })
   pi.registerTool({
@@ -70,12 +146,12 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
     label: 'Send one project request',
     outputSchema,
     description:
-      'Send to a connected project alias. ' +
+      'Send directly by known project name or explicit alias, without a setup or lookup step. ' +
       'Use discuss for advice; ' +
       'build only for local user-authorized implementation. Reuse the key for the identical send.',
     parameters: Type.Object(
       {
-        destination: Type.String({ maxLength: 40 }),
+        destination: Type.String({ minLength: 1, maxLength: 255 }),
         key: Type.String({ maxLength: 80 }),
         intent: Type.Union([Type.Literal('discuss'), Type.Literal('build')]),
         brief: Type.String({ minLength: 1, maxLength: 8000 }),
@@ -83,7 +159,9 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
       { additionalProperties: false },
     ),
     async execute(_id, args, _signal, _update, ctx) {
-      const { mail, root } = current(ctx.cwd)
+      const source = sourceRoot()
+      remember(agentDir, knownCheckouts(agentDir))
+      const { mail, root } = current(source)
       const start = installedReceiver(mail.agentDir, options?.wrapper)
       const id = mail.send(
         root,
@@ -106,8 +184,8 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
       { id: Type.String({ maxLength: 36 }) },
       { additionalProperties: false },
     ),
-    async execute(_id, { id }, _signal, _update, ctx) {
-      const { mail, root } = current(ctx.cwd)
+    async execute(_id, { id }) {
+      const { mail, root } = current(sourceRoot())
       return structuredResult(mail.observe(root, id))
     },
   })
@@ -167,11 +245,12 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
     })
   }
   const close = () => {
+    origin = undefined
     clearInterval(timer)
     return detach()
   }
   const connect = (root: string) => {
-    const mail = HandoffStore.open(options?.agentDir)
+    const mail = HandoffStore.open(agentDir)
 
     if (!mail) {
       return undefined
@@ -195,19 +274,38 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
     pi,
     requireHost,
     (root) => {
+      if (root !== sourceRoot()) {
+        return
+      }
+
       const host = current(root)
       host.mail.heartbeat(host.root, host.token, false, host.name)
     },
-    options?.agentDir,
+    discover,
+    agentDir,
   )
   pi.on('session_shutdown', close)
   pi.on('session_start', async (_event, ctx) => {
     await close()
 
-    if (process.env.PI_HARNESS_WORKER || (!options && !capturePiHost().wrapper)) {
+    if (
+      ctx.mode !== 'tui' ||
+      !ctx.hasUI ||
+      process.env.PI_HARNESS_WORKER ||
+      (!options && !capturePiHost().wrapper)
+    ) {
       return
     }
 
+    // Session files can carry a cwd. Only the actual interactive launch directory speaks for
+    // the user. SDK fixtures supply the equivalent launch directory via their session context.
+    const launched = realpathSync(options ? ctx.cwd : process.cwd())
+
+    if (launched !== realpathSync(ctx.cwd)) {
+      return
+    }
+
+    origin = launchOrigin(launched, agentDir)
     const tick = () => {
       try {
         const session = liveSession(ctx)
@@ -218,10 +316,11 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
         }
 
         // A user may enroll an already-open checkout without restarting or waking a model.
-        receiver ??= connect(ctx.cwd)
+        const root = sourceRoot()
+        receiver ??= connect(root)
 
         if (receiver) {
-          if (!receiver.tick(false) && receiver.mail.local(ctx.cwd)?.name !== receiver.name) {
+          if (!receiver.tick(false) && receiver.mail.local(root)?.name !== receiver.name) {
             void detach()
             return
           }

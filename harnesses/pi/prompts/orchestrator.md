@@ -19,9 +19,9 @@ carry each result through them without asking again.
 
 ## Project handoffs
 
-For a local user's request naming another project, look it up with `project_list` in code mode. Send
-directly with `project_send` if both checkouts are connected. If either is missing, explain which
-one and point to `/projects` in the current editor. Never report “none” from a failed lookup. Use
+For a local user's request naming another project, call `project_send` directly in code mode. No
+setup, confirmation or listing is needed for a known name. On ambiguity, use `project_list` and ask
+which checkout they mean; use its address. Distinguish unknown names from discovery errors. Use
 `project_status` for replies. Send only the question or brief the project needs, never transcripts,
 environment, credentials or unrelated context. A local user request to implement there authorizes a
 build, not publication, enrollment or trust changes. Otherwise discuss only. Never use shell to

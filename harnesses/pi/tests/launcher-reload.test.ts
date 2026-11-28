@@ -15,6 +15,9 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { shellQuote } from '../src/pi-host.ts'
+import { resolveExecution } from '../src/worker-execution.ts'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
@@ -31,11 +34,72 @@ const terminal =
   'Object.defineProperty(globalThis,"fetch",{get:()=>fetch,set:()=>{}});'
 const terminalOptions = `--import=data:text/javascript,${encodeURIComponent(terminal)}`
 
+test('installed TUI sends directly to a known offline checkout on first use', async (t) => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'handoff-first-')))
+  t.after(() => rm(base, { recursive: true, force: true }))
+  const source = join(base, 'agents')
+  const target = join(base, 'tldraw-sync')
+
+  for (const cwd of [source, target]) {
+    const init = spawnSync('git', ['init', '-q', '--template=', cwd])
+    assert.equal(init.status, 0, String(init.stderr))
+  }
+
+  const { destination, wrapper } = await install(join(base, 'agent'))
+  const policy = JSON.stringify({
+    version: 1,
+    projects: { [target]: { execution: 'required-isolation', decidedAt: 'test' } },
+  })
+  await writeFile(join(destination, 'harness-trust.json'), policy)
+  assert.equal(HandoffStore.open(destination), undefined)
+
+  // The detached receiver deliberately drops NODE_OPTIONS. Inject its scripted provider at
+  // the disposable wrapper boundary rather than allowing the sender to pass credentials.
+  const receiver = pathToFileURL(join(harnessRoot, 'tests/handoff-model.ts')).href
+  const installed = await readFile(wrapper, 'utf8')
+  await writeFile(
+    wrapper,
+    installed.replace(
+      '#!/bin/sh\n',
+      '#!/bin/sh\n' +
+        'if [ "$1" = project-receive ]; then\n' +
+        `  export NODE_OPTIONS=${shellQuote('--import=' + receiver)}\nfi\n`,
+    ),
+  )
+  const model = join(harnessRoot, 'tests/handoff-launcher-model.ts')
+  const run = spawnSync(
+    wrapper,
+    [
+      '--offline',
+      '--extension',
+      model,
+      '--model',
+      'capture/capture',
+      'Ask tldraw-sync to explain the fixture value.',
+    ],
+    {
+      cwd: source,
+      env: { ...process.env, HOME: base, NODE_OPTIONS: terminalOptions },
+      encoding: 'utf8',
+      timeout: 30_000,
+    },
+  )
+  assert.equal(run.status, 0, String(run.error ?? run.stderr) + run.stdout.slice(-1500))
+  const result = await readFile(join(source, 'outcome.json'), 'utf8')
+  assert.match(result, /Discussion reply from destination/, result)
+  assert.match(result, /done/)
+  const registryPath = join(destination, 'harness-trust.json')
+  assert.equal(await readFile(registryPath, 'utf8'), policy)
+  const decisions = { registryPath, environment: {} }
+  assert.equal((await resolveExecution(source, false, decisions)).mode, 'isolated')
+  assert.equal((await resolveExecution(target, false, decisions)).mode, 'required-isolation')
+})
+
 test('installed Pi reloads new tools under the active role policy', async (t) => {
   const base = await mkdtemp(join(tmpdir(), 'pi-launcher-reload-'))
   t.after(() => rm(base, { recursive: true, force: true }))
   const root = join(base, 'project')
-  await mkdir(root)
+  assert.equal(spawnSync('git', ['init', '-q', '--template=', root]).status, 0)
   const { destination, wrapper } = await install(join(base, 'private'))
   const probe = join(base, 'probe.ts')
   const receipt = join(base, 'probe.json')
@@ -198,7 +262,7 @@ test('interactive exit and legacy resume identify the CLI and preserve the sessi
   )
   const discovered = HandoffStore.discover(root, destination)
   assert.deepEqual(discovered, { source: null, projects: [] })
-  assert.equal(HandoffStore.open(destination), undefined, 'a TUI launch is not consent')
+  assert.equal(HandoffStore.open(destination), undefined, 'a non-checkout is not advertised')
   const command = /To resume this session:[^\n]*\n([^\n]+)/.exec(output)?.[1]
   assert.ok(command, output.slice(-3000))
   assert.match(command, /pi-harness/)
@@ -390,5 +454,9 @@ test('an older wrapper reopens the original chat in the newly installed release'
     timeout: 20000,
   })
   assert.equal(opened.status, 0, opened.stderr)
-  assert.equal(HandoffStore.open(destination), undefined, 'reload never connects a checkout')
+  assert.equal(
+    HandoffStore.open(destination),
+    undefined,
+    'opening a non-checkout does not advertise it',
+  )
 })

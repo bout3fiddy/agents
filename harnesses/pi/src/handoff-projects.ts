@@ -43,6 +43,7 @@ export function registerProjects(
   pi: ExtensionAPI,
   requireHost: () => void,
   attach: (root: string) => void,
+  discover: () => ReturnType<typeof HandoffStore.discover>,
   agentDir = dirname(installPath()),
 ) {
   pi.registerCommand('projects', {
@@ -56,7 +57,7 @@ export function registerProjects(
         }
 
         const session = ctx.sessionManager.getSessionId()
-        const { source, projects } = HandoffStore.discover(ctx.cwd, agentDir)
+        const { source, projects } = discover()
         const rows = projects.map((p) => `${p.name} · ${p.presence} · ${JSON.stringify(p.root)}`)
         const title = rows.length ? `${rows.length} known projects` : 'No known projects'
         const heading = `${title} · This checkout: ${source ?? 'not connected'}`
@@ -70,7 +71,8 @@ export function registerProjects(
 
         if (selected) {
           ctx.ui.notify(
-            `Alias: ${selected.name}\nCheckout: ${JSON.stringify(selected.root)}`,
+            `Name: ${selected.name}\nAddress: ${selected.address}\n` +
+              `Checkout: ${JSON.stringify(selected.root)}`,
             'info',
           )
           return

@@ -8,7 +8,7 @@ const limit = 256 * 1024
 const reference = 'Follow [Tiger Style](TIGER_STYLE.md).'
 const flags = constants.O_NOFOLLOW | constants.O_NONBLOCK
 
-export async function projectRoot(cwd: string): Promise<string> {
+export function gitWorktreeRoot(cwd: string): string | undefined {
   try {
     return execFileSync('git', ['rev-parse', '--show-toplevel'], {
       cwd,
@@ -23,8 +23,12 @@ export async function projectRoot(cwd: string): Promise<string> {
       throw error
     }
 
-    return realpath(cwd)
+    return undefined
   }
+}
+
+export async function projectRoot(cwd: string): Promise<string> {
+  return gitWorktreeRoot(cwd) ?? realpath(cwd)
 }
 
 async function claim(path: string): Promise<void> {

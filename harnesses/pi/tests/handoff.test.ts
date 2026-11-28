@@ -85,7 +85,7 @@ test('private admission, dead owners, conflicting keys and side-effect-free prob
   }
 
   mail.leave(root, 'destination')
-  assert.throws(() => send('again'), /enrolled/)
+  assert.throws(() => send('again'), /Unknown project name/)
   await chmod(join(agent, 'handoffs-v1'), 0o755)
   assert.throws(() => HandoffStore.open(agent), /private/)
 })
@@ -113,7 +113,7 @@ test('conflicting aliases and stale confirmations never redirect mail', async (t
       assert.equal(cwd, expected)
       return process.pid
     })
-  assert.throws(() => send(first), /enrolled/)
+  assert.throws(() => send(first), /not a path/)
   assert.throws(() => mail.enroll(first, 'source'), /belongs to another/)
   assert.equal(launches, 0)
   const id = send('catalog')

@@ -1,32 +1,25 @@
 # Ask another local project
 
-Ask **“Which projects are connected?”** in the installed interactive `pih`. Discovery lists the
-installation’s handoff aliases and receiver presence, even before this checkout is connected. A new
-installation starts with an empty list. Opening a checkout does not publish it.
+In the installed interactive `pih`, ask **“Ask catalog how it represents an ISBN.”** No connection,
+confirmation, lookup or running catalog session is needed. The request uses the checkout name. If
+two checkouts have the same name, Pi asks which one you meant and uses its stable address.
 
-To connect a pair, stay in the originating editor:
+The installation remembers the Git checkout opened by the interactive launcher. It also knows the
+repository containing its configured `harnesses/pi` source and existing exact Git checkout roots
+from local execution decisions and positive Pi project trust entries. It does not search the disk,
+expand parent trust rules or read project paths out of conversations. Headless sessions and workers
+cannot advertise themselves. Knowing a checkout changes neither execution policy nor Pi trust.
 
-1. Enter **`/projects`**, choose **Connect this checkout**, and accept or edit the suggested alias.
-   Confirm the alias and canonical directory.
-2. Enter **`/projects`** again and choose **Connect another checkout**. Select a suggested directory
-   or enter an absolute path. Review the alias and canonical directory before confirming.
-3. Ask **“Ask catalog how it represents an ISBN.”** Use the alias you confirmed. No restart or
-   running catalog session is needed.
-
-Cancel before confirmation to make no change. Connecting sends no request and does not change job
-execution trust. Suggested paths come from local execution settings, not a disk scan; a suggestion
-alone never makes a checkout reachable. The existing `pih project-enroll ALIAS` remains supported.
+Ask “Which projects are online?” to see names, addresses and receiver presence. Explicit aliases
+remain usable. `/projects` and `pih project-enroll ALIAS` are optional for adding a directory that
+the installation does not already know. Neither listing nor connecting sends a request.
 
 ## Send and receive
 
 Ask, for example, “Which of my projects are online?” or “Ask catalog how it represents an ISBN.” To
 request implementation, say “Have catalog implement ISBN validation and report its result.” The
 destination chooses the specific write paths; this is not permission to publish or involve another
-project. Only send the brief the recipient needs. The source orchestrator uses code mode:
-
-```js
-text(await tools.project_list({}))
-```
+project. Only send the brief the recipient needs. The source orchestrator sends it directly:
 
 ```js
 text(
@@ -48,7 +41,7 @@ text(await tools.project_status({ id: 'REQUEST_UUID' }))
 ```
 
 - `offline`, `starting` and `live` describe the **receiver**, not the outcome. A send reuses a live
-  pih host, even during a conversation, or starts one detached headless pih in the enrolled root.
+  pih host, even during a conversation, or starts one detached headless pih in the known checkout.
   Concurrent sends share a receiver. It drains requests serially and exits when empty if headless.
 - `queued` means accepted, `handling` means claimed, and `job` means a destination job is linked.
   None means success. A build uses the ordinary job runner, required isolation, project checks and
@@ -85,4 +78,5 @@ that directory user-owned and private. The limits are 128 projects, 1,024 retain
 characters per brief and 4,000 per reply. Full capacity rejects new records. After collecting a
 terminal result, run `pih project-forget REQUEST_UUID` in its source checkout to remove the record
 **and its key**. To remove an enrollment, collect and forget its requests at their sources, then run
-`pih project-leave ALIAS` there. Job history stays in the destination job store.
+`pih project-leave ALIAS` there. This removes the explicit alias, not independent installation
+evidence for the checkout. Job history stays in the destination job store.
