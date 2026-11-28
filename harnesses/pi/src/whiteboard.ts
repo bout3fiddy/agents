@@ -4,6 +4,7 @@ import { Type } from 'typebox'
 import { invariant } from './invariant.ts'
 import { textResult } from './file-tools.ts'
 import { BoardFeed, boardClock, type BoardClock } from './whiteboard-feed.ts'
+import { pickExisting } from './whiteboard-picker.ts'
 import { object, openBoardEndpoint, type BoardEndpoint } from './whiteboard-cli.ts'
 import {
   boardModes,
@@ -66,6 +67,7 @@ const parameters = Type.Object(
 class Attachment {
   private controller = new AbortController()
   private opening?: Promise<void>
+  private listener?: AbortController
   feed?: BoardFeed
 
   constructor(
@@ -77,19 +79,23 @@ class Attachment {
   cancel() {
     this.controller.abort()
     this.controller = new AbortController()
-    this.feed?.stop()
-    this.feed = undefined
+    this.stopListener()
     this.opening = undefined
   }
 
-  start(ctx: ExtensionContext, choice: LinkChoice) {
+  private stopListener() {
+    this.listener?.abort()
+    this.feed?.stop()
+    this.feed = undefined
+  }
+
+  start(ctx: ExtensionContext, choice: LinkChoice, menu: boolean, saved?: BoardLink) {
     if (this.opening) {
       return this.opening
     }
 
-    this.cancel()
     const signal = this.controller.signal
-    this.opening = this.connect(ctx, signal, choice).finally(() => {
+    this.opening = this.connect(ctx, signal, choice, menu, saved).finally(() => {
       if (!signal.aborted) {
         this.opening = undefined
       }
@@ -114,14 +120,39 @@ class Attachment {
 
     if (entry?.type === 'custom' && object(entry.data) && identifier(entry.data.session) && mode) {
       const saved = { owner, session: entry.data.session, mode }
-      await this.connect(ctx, this.controller.signal, { mode, recorded: true }, saved)
+      const target = entry.data.picked === true ? saved.session : undefined
+      await this.start(ctx, { mode, recorded: true, target }, false, saved)
     }
+  }
+
+  private async chooseStart(ctx: ExtensionContext, owner: string, signal: AbortSignal) {
+    const options = ['Start or reopen', 'Choose existing']
+    const action = await ctx.ui.select('Whiteboard', options, { signal })
+    const current = () => !signal.aborted && owner === ctx.sessionManager.getSessionId()
+
+    if (!current() || action !== 'Choose existing') {
+      return current() && action === 'Start or reopen'
+    }
+
+    const picked = await pickExisting(ctx, this.open, owner, signal, () => this.feed?.pause())
+
+    if (picked && current()) {
+      this.pi.appendEntry(attachment, { ...picked.link, picked: true })
+      this.attach(ctx, picked.link, picked.endpoint, signal)
+      ctx.ui.notify(
+        `Attached native board ${picked.link.session}. Keep using the paired iPad.`,
+        'info',
+      )
+    }
+
+    return false
   }
 
   private async connect(
     ctx: ExtensionContext,
     signal: AbortSignal,
     choice: LinkChoice,
+    menu: boolean,
     saved?: BoardLink,
   ) {
     invariant(!saved || saved.mode === choice.mode, 'A saved link keeps its recorded mode')
@@ -133,8 +164,13 @@ class Attachment {
         throw new Error('Whiteboard delivery needs a persistent pih session')
       }
 
+      if (menu && (!(await this.chooseStart(ctx, owner, signal)) || !current())) {
+        return
+      }
+
+      this.stopListener()
       const mode = choice.mode
-      const endpoint = await this.open(ctx.cwd, owner)
+      const endpoint = await this.open(ctx.cwd, owner, undefined, choice.target)
 
       if (!current()) {
         return
@@ -156,7 +192,12 @@ class Attachment {
         }
 
         const { link, draw, stage } = parseLink(data, owner, endpoint.binding, mode)
-        this.pi.appendEntry(attachment, link)
+
+        if (choice.target && link.session !== choice.target) {
+          throw new Error('Reopened whiteboard did not match the selected board')
+        }
+
+        this.pi.appendEntry(attachment, choice.target ? { ...link, picked: true } : link)
         this.attach(ctx, link, endpoint, signal)
         ctx.ui.notify(
           `Whiteboard ready (${mode}). iPad: ${draw}\nMac stage and QR access: ${stage}`,
@@ -176,8 +217,10 @@ class Attachment {
     endpoint: BoardEndpoint,
     signal: AbortSignal,
   ) {
-    invariant(!this.feed && !signal.aborted, 'Attaching a duplicate or obsolete board listener')
-    this.feed = new BoardFeed(this.pi, ctx, link, endpoint, signal, this.clock)
+    invariant(!signal.aborted, 'Cannot attach an obsolete board listener')
+    this.stopListener()
+    this.listener = new AbortController()
+    this.feed = new BoardFeed(this.pi, ctx, link, endpoint, this.listener.signal, this.clock)
     this.feed.schedule()
   }
 }
@@ -210,6 +253,7 @@ function present(path: string) {
 
 interface LinkChoice {
   mode: BoardMode
+  target?: string
 
   // True when this session already recorded the board's mode.
   recorded: boolean
@@ -244,7 +288,10 @@ function linkMode(ctx: ExtensionContext, owner: string, requested?: BoardMode): 
     )
   }
 
-  return { mode: known ?? requested ?? 'native', recorded: known !== undefined }
+  const data = linked?.type === 'custom' ? linked.data : undefined
+  const target =
+    object(data) && data.picked === true && identifier(data.session) ? data.session : undefined
+  return { mode: known ?? requested ?? 'native', recorded: known !== undefined, target }
 }
 
 function requestedMode(args: string): BoardMode | undefined {
@@ -277,8 +324,8 @@ export function registerWhiteboard(pi: ExtensionAPI, open = openBoardEndpoint, c
 function registerBoardCommands(pi: ExtensionAPI, board: Attachment) {
   pi.registerCommand('start_whiteboard', {
     description:
-      'Open this session’s whiteboard and listen for iPad requests. A new board is native ' +
-      'unless you pass legacy; an existing board keeps its mode.',
+      'Start or reopen this session’s whiteboard, or choose an existing native board. ' +
+      'Pass native to start or reopen directly.',
     async handler(args, ctx) {
       let choice: LinkChoice
 
@@ -290,7 +337,7 @@ function registerBoardCommands(pi: ExtensionAPI, board: Attachment) {
         return
       }
 
-      await board.start(ctx, choice)
+      await board.start(ctx, choice, !args.trim() && ctx.hasUI && ctx.mode === 'tui')
     },
   })
   pi.registerCommand('stop_whiteboard', {

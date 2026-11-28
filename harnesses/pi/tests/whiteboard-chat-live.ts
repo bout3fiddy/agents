@@ -109,7 +109,7 @@ const ui = {
   },
 } as unknown as ExtensionUIContext
 await session.bindExtensions({ mode: 'tui', uiContext: ui })
-await session.prompt('/start_whiteboard')
+await session.prompt('/start_whiteboard native')
 assert.deepEqual(errors, [], 'The real board must link at protocol ' + boardProtocol)
 console.log(
   'Open the iPad URL above. Turn off sharing the sketch, type a note and send it. ' +

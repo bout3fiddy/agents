@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, realpath, stat } from 'node:fs/promises'
+import { access, lstat, mkdir, mkdtemp, realpath, rename, rm, stat } from 'node:fs/promises'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { invariant } from './invariant.ts'
@@ -57,7 +57,17 @@ export class BoardUpgradeRequired extends Error {
   }
 }
 export type BoardCommand =
-  'link' | 'poll' | 'ack' | 'snapshot' | 'preview' | 'publish' | 'scene' | 'edit'
+  | 'link'
+  | 'poll'
+  | 'ack'
+  | 'snapshot'
+  | 'preview'
+  | 'publish'
+  | 'scene'
+  | 'edit'
+  | 'session-list'
+  | 'inspect'
+  | 'attach'
 export type BoardReply = Record<string, unknown>
 export interface BoardEndpoint {
   binding: string
@@ -107,7 +117,11 @@ async function launch(root: string, cwd: string): Promise<[string, ...string[]]>
   throw new MissingBoardCLI()
 }
 
-async function bindingPath(root: string, owner: string) {
+export function boardId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{16}$/.test(value)
+}
+
+async function bindingPath(root: string, owner: string, target?: string) {
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(owner)) {
     throw new Error('Invalid whiteboard session owner')
   }
@@ -119,7 +133,11 @@ async function bindingPath(root: string, owner: string) {
     throw new Error('Unsafe whiteboard directory')
   }
 
-  return join(directory, owner + '.json')
+  if (target !== undefined && !boardId(target)) {
+    throw new Error('Invalid existing whiteboard ID')
+  }
+
+  return join(directory, target ? `${owner}.${target}.json` : `${owner}.json`)
 }
 
 async function checkBinding(path: string, allowMissing: boolean) {
@@ -187,6 +205,15 @@ const hints: Record<string, string> = {
   request_id_reused: 'That request_id named a different edit. Omit it or use a new one.',
   invalid_records: 'The edit records do not match the scene. Fix the file against the scene.',
   invalid_request: 'The edit file does not match the native edit schema.',
+  not_running: 'No whiteboard daemon is running.',
+  event_in_flight: 'Finish the outstanding delivery in its owning session. Neither board moved.',
+  board_unavailable: 'The selected board is unavailable.',
+  unknown_session: 'The selected board no longer exists.',
+  personal_board: 'The personal board cannot be attached.',
+  native_only: 'Only native boards can be attached.',
+  confirmation_required: 'The assignment was not confirmed. Choose the board again.',
+  binding_exists: 'The output binding already exists. Choose the board again.',
+  not_authorized: 'This binding no longer controls the board.',
   stage_closed: 'Reopen the Mac stage with /start_whiteboard.',
   revision_conflict: 'The agent print changed. Take a fresh snapshot.',
   sketch_changed: 'The sketch changed. Take a fresh snapshot.',
@@ -210,6 +237,22 @@ function genericHint(command: BoardCommand) {
 function commandFailure(command: BoardCommand, failure: unknown, exit?: unknown) {
   const code = object(failure) && failure.status === 'failure' ? failure.code : undefined
   const named = typeof code === 'string' && Object.hasOwn(hints, code) ? hints[code] : undefined
+
+  if (command === 'attach') {
+    if (code === 'assignment_changed') {
+      return new AttachNeedsInspection('The whiteboard assignment changed.')
+    }
+
+    if (code === 'binding_install_failed') {
+      return new AttachNeedsInspection(
+        'The assignment was saved but its binding was not installed. Choose the same board again.',
+      )
+    }
+
+    if (!named) {
+      return uncertainAttach()
+    }
+  }
 
   if (command !== 'edit') {
     return new BoardCommandFailed(
@@ -238,6 +281,47 @@ function commandFailure(command: BoardCommand, failure: unknown, exit?: unknown)
   )
 }
 
+export class AttachNeedsInspection extends Error {}
+
+function uncertainAttach() {
+  return new AttachNeedsInspection(
+    'The assignment may have changed without a usable binding. Choose the same board to recover.',
+  )
+}
+
+// Never overwrite a binding used by an endpoint for a different board. Each selected board has
+// its own stable restore path; every attempt gets a new, nonexisting output in a private directory.
+async function installAttached(
+  binding: string,
+  target: string,
+  invoke: (out: string) => Promise<BoardReply>,
+  signal: AbortSignal,
+) {
+  await checkBinding(binding, true)
+  const directory = await mkdtemp(join(dirname(binding), '.attach-'))
+  const out = join(directory, 'binding.json')
+
+  try {
+    const reply = await invoke(out)
+
+    if (reply.code !== 'attached' || reply.session !== target || Object.keys(reply).length !== 3) {
+      throw uncertainAttach()
+    }
+
+    try {
+      await checkBinding(out, false)
+      signal.throwIfAborted()
+      await rename(out, binding)
+    } catch {
+      throw uncertainAttach()
+    }
+
+    return reply
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
 // Replies that name artifacts must never carry binding credentials.
 const guardedReplies: BoardCommand[] = ['snapshot', 'scene', 'edit']
 
@@ -246,10 +330,11 @@ export async function openBoardEndpoint(
   cwd: string,
   owner: string,
   requested = boardProtocol,
+  target?: string,
 ): Promise<BoardEndpoint> {
   const root = await realpath(await projectRoot(cwd))
   const [bin, ...prefix] = await launch(root, cwd)
-  const binding = await bindingPath(root, owner)
+  const binding = await bindingPath(root, owner, target)
 
   // `status` needs no binding and changes nothing. It is asked only after a mismatch.
   async function daemonProtocol(signal: AbortSignal): Promise<BoardVersions['daemon']> {
@@ -279,70 +364,93 @@ export async function openBoardEndpoint(
     return new BoardUpgradeRequired({ requested, cli, daemon: await daemonProtocol(signal) })
   }
 
+  async function invoke(command: BoardCommand, argv: string[], signal: AbortSignal) {
+    const link = command === 'link'
+    const verb = command === 'session-list' ? command : 'whiteboard-' + command
+
+    // A preview waits for the Mac stage to draw the draft.
+    const options = {
+      cwd,
+      signal,
+      timeout: command === 'poll' ? 1500 : command === 'preview' ? 40000 : 15000,
+      maxBuffer: (command === 'poll' ? 2 : 1) * 1024 * 1024,
+      killSignal: 'SIGKILL' as const,
+      encoding: 'utf8' as const,
+    }
+    let response: unknown
+
+    try {
+      const { stdout } = await execute(bin, [...prefix, verb, ...argv, '--json'], options)
+      response = JSON.parse(stdout, guardedReplies.includes(command) ? publicField : undefined)
+    } catch (error) {
+      signal.throwIfAborted()
+
+      if (object(error) && error.code === 'ENOENT') {
+        throw new MissingBoardCLI()
+      }
+
+      if (object(error) && typeof error.stdout === 'string') {
+        try {
+          response = JSON.parse(error.stdout)
+        } catch {
+          // Never expose malformed stdout (it may contain private credentials).
+        }
+      }
+
+      if (object(response) && response.code === 'upgrade_required') {
+        throw await mismatch(requiredByCLI(response), signal)
+      }
+
+      throw commandFailure(command, response, object(error) ? error.code : undefined)
+    }
+
+    if (!object(response) || response.status !== 'success') {
+      throw commandFailure(command, response)
+    }
+
+    if ((link || command === 'poll') && response.protocol !== requested) {
+      throw await mismatch(protocolNumber(response.protocol), signal)
+    }
+
+    if (link) {
+      await checkBinding(binding, false)
+    }
+
+    return response
+  }
+
   return {
     binding,
     async run(command, args, signal) {
-      await checkBinding(binding, command === 'link')
+      if (command === 'session-list') {
+        return invoke(command, [], signal)
+      }
+
+      if (command === 'inspect' || command === 'attach') {
+        invariant(boardId(target), 'Inspection and attach require one selected target')
+        const argv = ['--owner', owner, '--target', target]
+
+        if (command === 'inspect') {
+          return invoke(command, argv, signal)
+        }
+
+        return installAttached(
+          binding,
+          target,
+          (out) => invoke(command, [...argv, ...args, '--out', out], signal),
+          signal,
+        )
+      }
+
       const link = command === 'link'
+      await checkBinding(binding, link && !target)
       const argv = link ? ['--owner', owner, '--out', binding] : ['--binding', binding]
 
       if (link || command === 'poll') {
         argv.push('--protocol', String(requested))
       }
 
-      // A preview waits for the Mac stage to draw the draft.
-      const options = {
-        cwd,
-        signal,
-        timeout: command === 'poll' ? 1500 : command === 'preview' ? 40000 : 15000,
-        maxBuffer: (command === 'poll' ? 2 : 1) * 1024 * 1024,
-        killSignal: 'SIGKILL' as const,
-        encoding: 'utf8' as const,
-      }
-      let response: unknown
-
-      try {
-        const { stdout } = await execute(
-          bin,
-          [...prefix, 'whiteboard-' + command, ...argv, ...args, '--json'],
-          options,
-        )
-        response = JSON.parse(stdout, guardedReplies.includes(command) ? publicField : undefined)
-      } catch (error) {
-        signal.throwIfAborted()
-
-        if (object(error) && error.code === 'ENOENT') {
-          throw new MissingBoardCLI()
-        }
-
-        if (object(error) && typeof error.stdout === 'string') {
-          try {
-            response = JSON.parse(error.stdout)
-          } catch {
-            // Never expose malformed stdout (it may contain private credentials).
-          }
-        }
-
-        if (object(response) && response.code === 'upgrade_required') {
-          throw await mismatch(requiredByCLI(response), signal)
-        }
-
-        throw commandFailure(command, response, object(error) ? error.code : undefined)
-      }
-
-      if (!object(response) || response.status !== 'success') {
-        throw commandFailure(command, response)
-      }
-
-      if ((link || command === 'poll') && response.protocol !== requested) {
-        throw await mismatch(protocolNumber(response.protocol), signal)
-      }
-
-      if (link) {
-        await checkBinding(binding, false)
-      }
-
-      return response
+      return invoke(command, [...argv, ...args], signal)
     },
   }
 }

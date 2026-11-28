@@ -1,0 +1,316 @@
+import assert from 'node:assert/strict'
+import { lstat, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import type { ExtensionUIContext } from '@earendil-works/pi-coding-agent'
+import { openBoardEndpoint } from '../src/whiteboard-cli.ts'
+import { registerWhiteboard } from '../src/whiteboard.ts'
+import { captureSession } from './session-support.ts'
+import { fixture } from './support.ts'
+import { ManualClock } from './whiteboard-support.ts'
+
+const target = '1111111111111111'
+const other = '2222222222222222'
+const revision = 'a'.repeat(64)
+const newer = 'b'.repeat(64)
+const success = (code: string, data = {}) => ({ status: 'success', code, ...data })
+const failure = (code: string) => ({ status: 'failure', code, message: 'private-marker' })
+const inspect = (rev = revision, leave: string | null = other, displace: string | null = 'old') =>
+  success('inspected', { session: target, revision: rev, leave, displace })
+const sessions = ['default', other, target].map((id) => ({
+  id,
+  name: 'Notes',
+  named_by: 'person',
+  label: 'Notes',
+  created_at_ms: 1,
+  stage_url: 'http://stage',
+}))
+const list = success('sessions', { sessions })
+const attached = success('attached', { session: target })
+
+// Disposable subprocess: consume a bounded response schedule and capture only argv. Fresh output
+// files must not exist, even on a second attach after a failure to install the first binding.
+const cli = `#!/usr/bin/env node
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+const plan = JSON.parse(fs.readFileSync('plan.json', 'utf8'))
+fs.appendFileSync('calls', JSON.stringify(args) + '\\n')
+const step = plan.shift()
+fs.writeFileSync('plan.json', JSON.stringify(plan))
+if (!step) process.exit(99)
+const out = args.indexOf('--out')
+if (out !== -1 && step.status === 'success' && !step.missing) {
+  fs.writeFileSync(args[out + 1], 'private-marker', { mode: 0o600, flag: 'wx' })
+  if (args[0] === 'whiteboard-link') step.binding_file = args[out + 1]
+}
+if (step.dropReply) process.exit(1)
+delete step.missing
+console.log(JSON.stringify(step))
+if (step.status === 'failure') process.exit(1)
+`
+
+async function harness(t: TestContext) {
+  const { base, root } = await fixture()
+  const bin = join(base, 'cli.cjs')
+  await writeFile(bin, cli, { mode: 0o700 })
+  const previous = process.env.PI_WHITEBOARD_BIN
+  process.env.PI_WHITEBOARD_BIN = bin
+  const clock = new ManualClock()
+  const model: string[] = []
+  const { session, runtime } = await captureSession(
+    root,
+    base,
+    [(pi) => registerWhiteboard(pi, openBoardEndpoint, clock)],
+    async (context) => {
+      model.push(JSON.stringify(context.messages.at(-1)?.content))
+      return [{ type: 'text', text: 'Done.' }]
+    },
+  )
+  t.after(async () => {
+    await session.dispose()
+    await runtime.settleCredentialWrites()
+
+    if (previous === undefined) {
+      delete process.env.PI_WHITEBOARD_BIN
+    } else {
+      process.env.PI_WHITEBOARD_BIN = previous
+    }
+
+    await rm(base, { recursive: true, force: true })
+  })
+  const prompts: string[] = []
+  const notices: string[] = []
+  const confirmations: boolean[] = []
+  const choices: (string | undefined)[] = []
+  const ui = {
+    select: async (_title: string, options: string[]) => {
+      prompts.push(options.join('\n'))
+      return choices.shift()
+    },
+    confirm: async (title: string, message: string) => {
+      prompts.push(title + '\n' + message)
+      return confirmations.shift() ?? false
+    },
+    notify: (message: string) => notices.push(message),
+  } as unknown as ExtensionUIContext
+  await session.bindExtensions({ mode: 'tui', uiContext: ui })
+  await session.prompt('Begin session')
+  const owner = session.sessionManager.getSessionId()
+  const endpoint = await openBoardEndpoint(root, owner, undefined, target)
+  const links = () =>
+    session.sessionManager
+      .getEntries()
+      .filter((e) => e.type === 'custom' && e.customType === 'pi-whiteboard-link')
+
+  async function plan(...rows: object[]) {
+    await writeFile(join(root, 'plan.json'), JSON.stringify(rows))
+    await writeFile(join(root, 'calls'), '')
+  }
+
+  async function calls(): Promise<string[][]> {
+    const rows = (await readFile(join(root, 'calls'), 'utf8')).trim()
+    assert.equal(await readFile(join(root, 'plan.json'), 'utf8'), '[]')
+    return rows ? rows.split('\n').map((row) => JSON.parse(row)) : []
+  }
+
+  async function pick(...answers: boolean[]) {
+    choices.push('Choose existing', `${target}  Notes`)
+    confirmations.push(...answers)
+    await session.prompt('/start_whiteboard')
+  }
+
+  return {
+    root,
+    owner,
+    session,
+    clock,
+    model,
+    endpoint,
+    links,
+    choices,
+    prompts,
+    notices,
+    plan,
+    calls,
+    pick,
+  }
+}
+
+function polled(owner: string, session: string, events: object[] = []) {
+  return success('polled', {
+    owner,
+    session,
+    events,
+    protocol: 4,
+    sketch_hash: 's',
+    agent_revision: 1,
+  })
+}
+
+test('cancel or unfinished delivery keeps the old binding, link and listener', async (t) => {
+  const h = await harness(t)
+  await h.plan(
+    success('linked', {
+      session: other,
+      owner: h.owner,
+      protocol: 4,
+      native: true,
+      draw_url: 'http://local/draw',
+      stage_url: 'http://local/stage',
+    }),
+  )
+  await h.session.prompt('/start_whiteboard native')
+  const oldBinding = (await h.calls())[0]![4]!
+  assert.equal(h.links().length, 1)
+
+  for (const [choices, rows] of [
+    [[undefined], []],
+    [['Choose existing', undefined], [list]],
+    [
+      ['Choose existing', `${target}  Notes`],
+      [list, inspect()],
+    ],
+  ] as const) {
+    h.choices.push(...choices)
+    await h.plan(...rows)
+    await h.session.prompt('/start_whiteboard')
+    assert.equal((await h.calls()).length, rows.length)
+    assert.equal(h.links().length, 1)
+  }
+
+  await h.plan(list, inspect(), failure('event_in_flight'))
+  await h.pick(true)
+  assert.equal((await h.calls()).length, 3, 'An unfinished delivery is not retried')
+  assert.match(h.notices.at(-1)!, /Finish the outstanding delivery/)
+  assert.equal(h.links().length, 1)
+  await assert.rejects(lstat(h.endpoint.binding), { code: 'ENOENT' })
+  await h.plan(polled(h.owner, other))
+  await h.clock.tick()
+  assert.equal((await h.calls())[0]![2], oldBinding)
+  assert.equal(h.model.length, 1, 'No model invocation for the picker')
+
+  // A later, explicitly approved transfer replaces the live poller without a reload.
+  await h.plan(list, inspect(), attached)
+  await h.pick(true)
+  assert.equal((await h.calls()).length, 3)
+  assert.equal(h.links().length, 2)
+  await h.plan(polled(h.owner, target))
+  await h.clock.tick()
+  assert.equal((await h.calls())[0]![2], h.endpoint.binding)
+  assert.notEqual(h.endpoint.binding, oldBinding)
+})
+
+test('a stale attach requires consent to displace the winner', async (t) => {
+  const h = await harness(t)
+  await h.plan(list, inspect(), failure('assignment_changed'), inspect(newer, null, 'winner'))
+  await h.pick(true, false)
+  assert.deepEqual(
+    (await h.calls()).map((args) => args[0]),
+    ['session-list', 'whiteboard-inspect', 'whiteboard-attach', 'whiteboard-inspect'],
+  )
+  assert.deepEqual(h.prompts.slice(-2), [
+    `Attach board ${target}?\nLeave board ${other}.\nDisplace owner old from board ${target}.`,
+    `Attach board ${target}?\nDisplace owner winner from board ${target}.`,
+  ])
+  assert.equal(h.links().length, 0)
+  assert.equal(h.clock.delay, undefined)
+})
+
+test('invalid responses cannot authorize attach; retries are bounded', async (t) => {
+  const h = await harness(t)
+
+  for (const rows of [
+    [list, { ...inspect(), session: other }],
+    [list, { ...inspect(), leave: 'default' }],
+    [list, { ...inspect(), displace: 'private-marker\nunsafe' }],
+    [list, { ...inspect(), revision: 'old' }],
+  ]) {
+    await h.plan(...rows)
+    await h.pick()
+    assert.deepEqual(
+      (await h.calls()).map((args) => args[0]),
+      ['session-list', 'whiteboard-inspect'],
+    )
+    assert.match(h.notices.at(-1)!, /Invalid existing whiteboard response/)
+  }
+
+  for (const rows of [[...sessions, ...sessions], Array(65).fill(sessions[0])]) {
+    h.choices.push('Choose existing')
+    await h.plan(success('sessions', { sessions: rows }))
+    await h.session.prompt('/start_whiteboard')
+    assert.deepEqual(await h.calls(), [['session-list', '--json']])
+    assert.match(h.notices.at(-1)!, /Invalid existing whiteboard response/)
+  }
+
+  const absent = failure('no_response')
+  const again = inspect(newer, null, null)
+  await h.plan(list, inspect(), absent, again, absent)
+  await h.pick(true)
+  assert.equal((await h.calls()).length, 5)
+  assert.match(h.notices.at(-1)!, /assignment may have changed/)
+  assert.equal(h.links().length, 0)
+  assert.equal(h.clock.delay, undefined)
+  assert.doesNotMatch(JSON.stringify(h.notices), /private-marker/)
+})
+
+const faults = {
+  no_response: { ...attached, dropReply: true },
+  'missing-file': { ...attached, missing: true },
+  'wrong-target': { ...attached, session: other },
+  binding_install_failed: failure('binding_install_failed'),
+}
+
+for (const [fault, first] of Object.entries(faults)) {
+  test(`picker recovers ${fault} and routes the next Send after reload`, async (t) => {
+    const h = await harness(t)
+    await h.plan(list, inspect(), first, inspect(newer, null, null), attached)
+    await h.pick(true)
+    const calls = await h.calls()
+    const inspectArgs = ['whiteboard-inspect', '--owner', h.owner, '--target', target, '--json']
+    assert.deepEqual(calls[0], ['session-list', '--json'])
+    assert.deepEqual(calls[1], inspectArgs)
+    assert.deepEqual(calls[3], inspectArgs)
+    const attachArgs = ['whiteboard-attach', '--owner', h.owner, '--target', target, '--revision']
+    const out = (args: string[]) => args[args.indexOf('--out') + 1]!
+    const firstOut = out(calls[2]!)
+    const secondOut = out(calls[4]!)
+    assert.deepEqual(calls[2], [
+      ...attachArgs,
+      revision,
+      '--leave',
+      other,
+      '--displace',
+      'old',
+      '--out',
+      firstOut,
+      '--json',
+    ])
+    assert.deepEqual(calls[4], [...attachArgs, newer, '--out', secondOut, '--json'])
+    assert.notEqual(firstOut, secondOut)
+    assert.notEqual(secondOut, h.endpoint.binding)
+    assert.equal(dirname(dirname(secondOut)), dirname(h.endpoint.binding))
+    await assert.rejects(lstat(dirname(firstOut)), { code: 'ENOENT' })
+    assert.equal((await lstat(h.endpoint.binding)).mode & 0o777, 0o600)
+    assert.equal(h.prompts[1], `${other}  Notes\n${target}  Notes`)
+    assert.equal(h.links().length, 1)
+    await h.session.reload()
+    const send = {
+      id: 'notify',
+      kind: 'sketch_notify',
+      text: 'Still paired',
+      request_id: '00000000-0000-4000-8000-000000000001',
+      sketch_hash: 's',
+      state: 'queued',
+      created_at_ms: 1,
+    }
+    await h.plan(polled(h.owner, target, [send]))
+    await h.clock.tick()
+    await h.session.waitForIdle()
+    assert.match(h.model.at(-1)!, /Still paired/)
+    assert.equal((await h.calls())[0]![2], await realpath(h.endpoint.binding))
+    assert.doesNotMatch(
+      JSON.stringify([h.model, h.notices, h.links(), h.prompts]),
+      /private-marker/,
+    )
+  })
+}
