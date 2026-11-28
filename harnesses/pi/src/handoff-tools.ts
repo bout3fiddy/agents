@@ -15,6 +15,8 @@ import { IncomingConversation, registerInbox } from './handoff-inbox.ts'
 import type { Launcher } from './job-runner.ts'
 import { installedReceiver, Receiver } from './handoff-receiver.ts'
 import type { HandleRequest } from './handoff-session.ts'
+import { plain, SidebarModel, type SidebarEntry, type Tone } from './sidebar-model.ts'
+import { projectResultType } from './sidebar-notices.ts'
 
 export type HandoffOptions = {
   agentDir: string
@@ -23,7 +25,6 @@ export type HandoffOptions = {
   launch?: Launcher
   tickMs?: number
 }
-const readyType = 'pi-project-result'
 const outputSchema = Type.Object({}, { additionalProperties: true })
 
 function launchOrigin(launched: string, agentDir: string) {
@@ -87,7 +88,55 @@ function remember(agentDir: string, roots: KnownCheckout[]) {
 
 export type BuildTurn = { request?: { id: string; revision: number } }
 
-export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions, turn: BuildTurn = {}) {
+type Outgoing = ReturnType<HandoffStore['outgoing']>[number]
+
+/** One request this conversation sent, as its own receipt shows it. Never the peer's job. */
+function outgoingEntry(request: Outgoing): SidebarEntry {
+  const offline = request.receiver === 'offline'
+  const words: Record<string, [string, Tone]> = {
+    queued: [offline ? 'Queued · destination offline' : 'Queued', 'waiting'],
+    pending: ['Waiting for the destination to decide', 'waiting'],
+    admitted: ['Admitted · starting', 'working'],
+    observing: ['Destination is observing existing work', 'working'],
+    handling: ['Being handled', 'working'],
+    job: [`Destination job ${request.job ?? ''} running`.replace('  ', ' '), 'working'],
+    waiting: ['Destination needs a decision', 'attention'],
+    done: ['Replied', 'done'],
+    failed: ['Could not finish', 'attention'],
+    interrupted: ['Interrupted · destination offline', 'attention'],
+  }
+  const [state, tone] = words[request.state] ?? [request.state, 'unknown']
+  const brief = plain(request.brief, 400)
+  return {
+    key: `outgoing:${request.id}`,
+    project: `to ${request.destination}`,
+    title: `${request.intent === 'build' ? 'Build' : 'Ask'}: ${brief.slice(0, 120)}`,
+    state,
+    tone,
+    ...(request.state === 'waiting' && {
+      action: `Answer in the ${request.destination} conversation`,
+    }),
+    detail: [
+      `Request: ${brief}`,
+      request.reply ? `Reply: ${request.reply}` : 'No reply yet.',
+      `Destination receiver: ${request.receiver}`,
+      request.job
+        ? `Destination job: ${request.job} (its details stay private to ${request.destination})`
+        : '',
+      `Request reference: ${request.id.slice(0, 8)}`,
+    ],
+
+    // Stable across refreshes: newest first comes from the query order.
+    at: 0,
+  }
+}
+
+export function registerHandoffs(
+  pi: ExtensionAPI,
+  options?: HandoffOptions,
+  turn: BuildTurn = {},
+  board = new SidebarModel(),
+) {
   const agentDir = options?.agentDir ?? dirname(installPath())
   const startReceiver = installedReceiver(options?.wrapper)
   let origin: KnownCheckout | undefined
@@ -270,7 +319,7 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions, tur
       ctx.sessionManager
         .getEntries()
         .flatMap((e) =>
-          e.type === 'custom_message' && e.customType === readyType
+          e.type === 'custom_message' && e.customType === projectResultType
             ? [(e.details as { id: string }).id]
             : [],
         ),
@@ -288,11 +337,32 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions, tur
 
     if (next) {
       ledger.offer(next.id, now)
+      let reply: ReturnType<HandoffStore['observe']> | undefined
+
+      try {
+        reply = host.mail.observe(host.root, next.id)
+      } catch {
+
+        // Display words only. Delivery must not depend on them; the card then says less.
+        reply = undefined
+      }
+
       pi.sendMessage(
         {
-          customType: readyType,
+          customType: projectResultType,
           display: true,
-          details: { id: next.id },
+
+          // The terminal card reads these; the model reads the content and uses project_status.
+          details: {
+            id: next.id,
+            ...(reply && {
+              destination: reply.destination,
+              state: reply.state,
+              receiver: reply.receiver,
+              ...(reply.job && { job: reply.job }),
+              ...(reply.reply && { reply: reply.reply.slice(0, 2000) }),
+            }),
+          },
           content: `Project request ${next.id} settled. Use project_status and report its result.`,
         },
         { triggerTurn: true },
@@ -300,11 +370,16 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions, tur
     }
   }
 
+  function publishOutgoing(session: string, host: Receiver) {
+    board.setWorkers('outgoing', host.mail.outgoing(host.name, session).map(outgoingEntry))
+  }
+
   const detach = () => {
     const previous = receiver
     inbox?.close()
     inbox = undefined
     receiver = undefined
+    board.setWorkers('outgoing', [])
     return previous?.close(startReceiver).catch(() => {
       console.error(
         'Project receiver could not release its lease cleanly; it expires automatically.',
@@ -400,9 +475,11 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions, tur
               session,
               randomUUID(),
               ctx,
+              board,
               options?.launch,
             )
-            inbox.render()
+            inbox.refresh()
+            publishOutgoing(session, receiver)
 
             if (inbox.offer(pi)) {
               return

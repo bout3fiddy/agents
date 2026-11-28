@@ -54,7 +54,7 @@ function modelLabel(id: string): string {
   return family[0]!.toUpperCase() + family.slice(1).toLowerCase() + (version ? ' ' + version : '')
 }
 
-/** Both the picker and the non-capturing panel observe existing processes only. */
+/** The picker observes existing processes only; guidance goes through their mailboxes. */
 export class WorkersView implements Focusable {
   private hasFocus = false
   readonly input = new Input({ prompt: 'Guidance › ' })
@@ -84,7 +84,6 @@ export class WorkersView implements Focusable {
     private readonly height: () => number,
     private readonly redraw: () => void,
     private readonly close: () => void,
-    readonly panel = false,
     autoRefresh = true,
   ) {
     this.conversationRenderer = new ConversationRenderer(theme)
@@ -197,10 +196,6 @@ export class WorkersView implements Focusable {
   }
 
   handleInput(data: string): void {
-    if (this.panel) {
-      return
-    }
-
     if (matchesKey(data, 'ctrl+o') || matchesKey(data, 'ctrl+c')) {
       this.close()
       return
@@ -268,7 +263,7 @@ export class WorkersView implements Focusable {
   }
 
   handleMouse(event: TuiMouseEvent) {
-    if (this.panel || this.composing || event.type !== 'wheel' || !event.wheelDelta) {
+    if (this.composing || event.type !== 'wheel' || !event.wheelDelta) {
       return
     }
 
@@ -332,9 +327,7 @@ export class WorkersView implements Focusable {
       '  ' +
       (this.activeTab ? `[Active ${active}]  Past ${past}` : `Active ${active}  [Past ${past}]`)
     const row = this.rows.find((item) => item.id === this.conversationId)
-    const lines = this.panel
-      ? this.renderPanel(inside)
-      : [top, ...(row ? this.renderChat(row, inside) : this.renderList(inside))]
+    const lines = [top, ...(row ? this.renderChat(row, inside) : this.renderList(inside))]
 
     if (width < 6) {
       return lines.map((line) => truncateToWidth(line, Math.max(1, width)))
@@ -592,31 +585,5 @@ export class WorkersView implements Focusable {
     }
 
     return text
-  }
-
-  private renderPanel(width: number): string[] {
-    const nodes = workerTree(this.rows, true)
-    const lines = [this.theme.bold('Subagents'), this.theme.fg('dim', '/workers to open')]
-
-    const capacity = Math.max(0, Math.floor((this.height() - 5) / 2))
-
-    for (const { row, depth, context } of nodes.slice(0, capacity)) {
-      const prefix = `${'  '.repeat(Math.min(depth, 2))}${depth ? '↳ ' : ''}`
-      lines.push(
-        this.theme.fg(
-          context ? 'dim' : 'accent',
-          terminalText(`${prefix}${names[row.info.role] ?? row.info.role} · ${status(row)}`),
-        ),
-      )
-      lines.push(terminalText(`${prefix}${row.state.summary ?? taskTitle(row.info.task)}`))
-    }
-
-    if (!nodes.length) {
-      lines.push('No active subagents')
-    } else if (nodes.length > capacity) {
-      lines.push(`+${nodes.length - capacity} more · /workers`)
-    }
-
-    return lines.slice(0, Math.max(3, this.height())).map((line) => truncateToWidth(line, width))
   }
 }

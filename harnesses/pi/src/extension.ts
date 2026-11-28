@@ -14,6 +14,8 @@ import { instructions } from './project.ts'
 import { loadRole, rolePrompt } from './roles.ts'
 import { runtimeVersion } from './runtime-version.ts'
 import { registerShellActivity } from './shell-render.ts'
+import { registerSidebar } from './sidebar.ts'
+import { SidebarModel } from './sidebar-model.ts'
 import registerSteering from './steering.ts'
 import { furnishTigerStyle } from './tiger-style.ts'
 import { registerTiming } from './timing.ts'
@@ -26,8 +28,11 @@ import { registerWorkshop } from './workshop.ts'
 // A running generation keeps matching code, prompts and tool policy until a real reload.
 const orchestratorPolicy = Promise.all([loadRole('orchestrator'), rolePrompt('orchestrator')])
 
-/** The harness extension. Tests supply their own job launcher; the installed one runs for real. */
-type HarnessOptions = { jobs?: JobOptions; handoffs?: HandoffOptions }
+/**
+ * The harness extension. Tests supply their own job launcher and may observe the sidebar model;
+ * the installed one runs for real.
+ */
+type HarnessOptions = { jobs?: JobOptions; handoffs?: HandoffOptions; sidebar?: SidebarModel }
 
 export function createHarness(options: HarnessOptions = {}) {
   return (pi: ExtensionAPI) => register(pi, options)
@@ -50,12 +55,14 @@ function register(pi: ExtensionAPI, options: HarnessOptions): void {
   registerInspectionMode(pi, scriptable, 'Script over the harness tools.')
   inspectionTools(pi)
   const workerWindow = { open: false }
-  registerWorkers(pi, workerWindow)
+  const board = options.sidebar ?? new SidebarModel()
+  const sidebar = registerSidebar(pi, board)
+  registerWorkers(pi, workerWindow, sidebar)
   registerGitHubRunWatch(pi)
   registerWhiteboard(pi)
   const buildTurn: BuildTurn = {}
   const decidingBuild = () => buildTurn.request !== undefined
-  registerHandoffs(pi, options.handoffs, buildTurn)
+  registerHandoffs(pi, options.handoffs, buildTurn, board)
   const { consultations } = registerWorkshop(pi)
   registerWorkshopContext(pi)
   registerDocumentTools(pi)

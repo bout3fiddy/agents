@@ -28,6 +28,7 @@ Follow the repository [Tiger Style](../../TIGER_STYLE.md).
 | Design advice                         | `src/workshop.ts`, `design-advice.ts`   |
 | Whiteboard                            | `src/whiteboard*.ts`                    |
 | Workers viewer                        | `src/workers-*.ts`                      |
+| Sidebar and notice cards              | `src/sidebar*.ts`                       |
 
 ## Rules for changes
 

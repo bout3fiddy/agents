@@ -77,9 +77,12 @@ are offered oldest first. Closing or losing the selected viewer releases undecid
 background receiver. If both processes disappear, the idle originating session can wake a receiver;
 otherwise reopen pih at the destination. Once claimed, late viewers can inspect but not readmit it.
 
-As work proceeds the row updates above the editor, for example **← catalog · j10 Validate ISBN ·
-running**. Progress does not wake the model. Ask **“How is that incoming build doing?”** for the
-jobs followed here, or ask about the project inbox for all incoming requests.
+As work proceeds its row in the sidebar's **Workers** tab updates, for example **j10 Validate ISBN ·
+from catalog · Running**. Progress does not wake the model. Ask **“How is that incoming build
+doing?”** for the jobs followed here, or ask about the project inbox for all incoming requests.
+Requests this conversation sent appear there too, as **to catalog** rows built from the request
+receipt only: state, receiver presence (`live`, `starting` or `offline`) and the reply. The
+destination's job details stay private to it.
 
 If catalog is following up on a request originally sent **from** this checkout, include that
 request's ID as `priorId` in `project_send`. Pi checks the retained request's source and destination
@@ -90,9 +93,10 @@ one live conversation, Pi shows it there. If several are open and none match, or
 the job runs in the background. The shared inbox shows a quiet count; nobody has to claim the work.
 
 - Type `/incoming` to open the project inbox. **Alt+I** is an optional shortcut. Select a request to
-  see why it appeared, where it runs, its phase, round and recorded checks. Choose **Expand row** to
-  keep details visible while you work. The widget shows up to four rows. The inbox includes earlier
-  retained requests, even those that finished before you opened it.
+  see why it appeared, where it runs, its phase, round and recorded checks. Choose **Show in
+  sidebar** to keep it listed and open its details there. The sidebar lists up to four followed
+  requests. The inbox includes earlier retained requests, even those that finished before you opened
+  it.
 - Choose **Follow here** for background work, or **Move here** to redirect a subscription. Closing
   or reopening a conversation does not restart a job. A linked conversation that is closed keeps its
   subscription; another destination conversation can still inspect it or move it. If somebody moved

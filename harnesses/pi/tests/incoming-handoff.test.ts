@@ -11,6 +11,7 @@ import { evidence, fixture } from './support.ts'
 import { runJob, type Launcher } from '../src/job-runner.ts'
 import { Receiver } from '../src/handoff-receiver.ts'
 import { type ExtensionUIContext } from '@earendil-works/pi-coding-agent'
+import { SidebarModel } from '../src/sidebar-model.ts'
 
 test('a live destination sees a running job owned by a separate receiver', async (t) => {
   const { root, base } = await fixture()
@@ -39,12 +40,13 @@ test('a live destination sees a running job owned by a separate receiver', async
     },
     (created) => mail.attach(id, created.id),
   )
-  const rows: string[][] = []
+  const board = new SidebarModel()
+  const widgets: string[] = []
   let status = ''
   const { session } = await captureSession(
     checkout,
     agentDir,
-    [createHarness({ handoffs: { agentDir, handle: unexpected } })],
+    [createHarness({ handoffs: { agentDir, handle: unexpected }, sidebar: board })],
     async (ctx) => {
       const result = ctx.messages.findLast((m) => m.role === 'toolResult')
 
@@ -69,15 +71,21 @@ test('a live destination sees a running job owned by a separate receiver', async
       mode: 'tui',
       uiContext: {
         ...session.extensionRunner.getUIContext(),
-        setWidget(key, lines) {
-          if (key === 'project-incoming' && Array.isArray(lines)) {
-            rows.push(lines)
-          }
+        setWidget(key) {
+          widgets.push(key)
         },
       },
     })
-    assert.match(rows.flat().join('\n'), /catalog.*j1.*Validate ISBN.*running/)
-    assert.equal(rows.at(-1)?.at(-1), 'Project inbox · 1 · /incoming for details')
+
+    // The followed request is a sidebar row in plain words, not a bottom list with an ID prefix.
+    const [row] = board.workers().filter((entry) => entry.key === `incoming:${id}`)
+    assert.equal(row?.project, 'from catalog')
+    assert.equal(row?.title, 'j1 Validate ISBN')
+    assert.match(row?.state ?? '', /^Running/)
+    assert.equal(row?.tone, 'working')
+    assert.ok(!`${row?.title} ${row?.state}`.includes(id.slice(0, 8)), 'No request ID in the row')
+    assert.ok(row?.detail.some((line) => line.includes('Isolated destination work')))
+    assert.ok(!widgets.includes('project-incoming'), 'The bottom incoming rows are gone')
     await session.prompt('How is that incoming job doing?')
     assert.match(status, /Validate ISBN/)
     assert.match(status, /running/)
@@ -114,6 +122,7 @@ test('linked build admission and fenced answer', { timeout: 20000 }, async (t) =
     })
   }
   const hosts: Awaited<ReturnType<typeof captureSession>>[] = []
+  const boards: SidebarModel[] = []
   t.after(async () => {
     for (const { session } of hosts) {
       await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
@@ -127,6 +136,8 @@ test('linked build admission and fenced answer', { timeout: 20000 }, async (t) =
   const admitted = gate()
   let offered = false
   const open = async (ui: Partial<ExtensionUIContext>) => {
+    const board = new SidebarModel()
+    boards.push(board)
     const host = await captureSession(
       checkout,
       agentDir,
@@ -138,6 +149,7 @@ test('linked build admission and fenced answer', { timeout: 20000 }, async (t) =
             launch,
             tickMs: 25,
           },
+          sidebar: board,
         }),
       ],
       async (ctx) => {
@@ -194,8 +206,7 @@ test('linked build admission and fenced answer', { timeout: 20000 }, async (t) =
     })
     return host.session
   }
-  let action = 'Expand row'
-  let expanded = ''
+  let action = 'Show in sidebar'
   let error = ''
   const a = await open({
     select: async (title, choices) => {
@@ -205,11 +216,6 @@ test('linked build admission and fenced answer', { timeout: 20000 }, async (t) =
 
       assert.ok(choices.includes(action), `${title}: ${choices}`)
       return action
-    },
-    setWidget: (_key, lines) => {
-      if (Array.isArray(lines)) {
-        expanded = lines.join('\n')
-      }
     },
     notify: (text) => {
       error = text
@@ -300,8 +306,12 @@ test('linked build admission and fenced answer', { timeout: 20000 }, async (t) =
   assert.ok(observed.includes(question))
   assert.match(observed, /Linked to the originating conversation/)
   await a.prompt('/incoming')
+  const followed = boards[0]!.find(`incoming:${id}`)
+  const expanded = followed?.detail.join('\n') ?? ''
   assert.match(expanded, /Linked to the originating conversation/)
   assert.ok(expanded.includes(question))
+  assert.equal(followed?.tone, 'attention')
+  assert.match(followed?.action ?? '', /^Answer with \/incoming: Which ISBN edition/)
   action = 'Answer question'
   await a.prompt('/incoming')
   assert.match(error, /not following/)

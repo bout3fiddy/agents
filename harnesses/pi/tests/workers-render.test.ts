@@ -344,7 +344,6 @@ test('chat view keeps raw toggle, scrolling, follow and wheel input', async () =
     () => {},
     () => {},
     false,
-    false,
   )
   await view.refresh()
   view.handleInput('\r')

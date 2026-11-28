@@ -111,6 +111,30 @@ starts with the recorded state of the session's open jobs.
 | `/jobs j12`        | Show one job in full                                       |
 | `/jobs cancel j12` | Request a stop. Its last recorded commit is kept           |
 | `/workers`         | Browse live workers and their conversations, send guidance |
+| `/sidebar`         | Focus the Workers and Notifications sidebar                |
+
+### Sidebar
+
+On a terminal at least 100 columns wide, a sidebar sits to the left of the chat and editor while
+there is something to show. **Workers** lists this conversation's jobs, project requests it follows
+and requests it sent to other projects, with decisions and blockers first. **Notifications** lists
+job outcomes, project replies and incoming build requests in plain words, newest first, with unread
+counts on the tabs. The same words replace the raw notice boxes in the transcript; the model still
+receives the original messages.
+
+Click a tab or a row; clicking never moves the cursor out of the editor, so a draft is safe. A row
+opens a pop-out with its progress, checks, decision or blocker and, for a local job, the latest
+worker activity; Esc closes it. With an empty editor, `/sidebar` gives it the keyboard: ↑↓ select,
+Enter open, Tab switches tabs, `a` marks notifications read and Esc returns to the editor. Any other
+key goes back to the editor and is typed there. On a narrower terminal one line above the editor
+summarizes both tabs; click it or enter `/sidebar` for a drawer. `/sidebar hide` and `/sidebar show`
+override the automatic display, and `/workers panel` opens the Workers tab.
+
+Other projects appear only through this conversation's own request receipts. The sidebar reads,
+never controls: cancelling, retrying and answering stay with `/jobs`, `/incoming` and the
+conversation. Pi exposes no getter for its fullscreen layout root, so the sidebar reads the
+renderer's `layoutRoot` field; `tests/sidebar.test.ts` fails if a Pi update renames it. The regular
+(non-fullscreen) renderer uses the summary line and drawer.
 
 Before the orchestrator stops after doing work, with no job running, the host asks it once whether a
 step you authorized is still undone. It then continues or says what it is waiting on.

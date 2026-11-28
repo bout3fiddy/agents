@@ -1,8 +1,13 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
+import type { SidebarControl } from './sidebar.ts'
 import { WorkersCatalog } from './workers-data.ts'
 import { WorkersView } from './workers-ui.ts'
 
-export function registerWorkers(pi: ExtensionAPI, window = { open: false }): void {
+export function registerWorkers(
+  pi: ExtensionAPI,
+  window = { open: false },
+  sidebar?: SidebarControl,
+): void {
   const catalog = (ctx: ExtensionContext) =>
     new WorkersCatalog(
       ctx.cwd,
@@ -21,50 +26,9 @@ export function registerWorkers(pi: ExtensionAPI, window = { open: false }): voi
       },
       ctx.sessionManager.getSessionId(),
     )
-  let closePanel: (() => void) | undefined
-  const panel = (ctx: ExtensionContext) => {
-    if (closePanel) {
-      closePanel()
-      closePanel = undefined
-      return
-    }
-
-    const source = catalog(ctx)
-    void ctx.ui
-      .custom<void>(
-        (tui, theme, _keys, done) => {
-          closePanel = () => {
-            closePanel = undefined
-            done()
-          }
-          return new WorkersView(
-            source,
-            theme,
-            () => Math.floor(tui.terminal.rows * 0.4),
-            () => tui.requestRender(),
-            closePanel,
-            true,
-          )
-        },
-        {
-          overlay: true,
-          overlayOptions: {
-            anchor: 'top-right',
-            width: 40,
-            maxHeight: '45%',
-            margin: 1,
-            nonCapturing: true,
-            visible: (width) => width >= 120,
-          },
-        },
-      )
-      .catch((error: unknown) => {
-        ctx.ui.notify(String(error), 'error')
-      })
-  }
 
   pi.registerCommand('workers', {
-    description: 'Browse live subagents and send guidance; /workers panel toggles the side panel',
+    description: 'Browse live subagents and send guidance; /workers panel opens the sidebar',
     async handler(args, ctx) {
       if (ctx.mode !== 'tui') {
         ctx.ui.notify(
@@ -74,8 +38,14 @@ export function registerWorkers(pi: ExtensionAPI, window = { open: false }): voi
         return
       }
 
+      // The side panel is the Workers tab of the sidebar.
       if (args.trim() === 'panel') {
-        panel(ctx)
+        if (sidebar) {
+          sidebar.open(ctx, 'workers')
+        } else {
+          ctx.ui.notify('The sidebar is unavailable in this host.', 'info')
+        }
+
         return
       }
 
@@ -102,9 +72,5 @@ export function registerWorkers(pi: ExtensionAPI, window = { open: false }): voi
         window.open = false
       }
     },
-  })
-  pi.on('session_shutdown', () => {
-    closePanel?.()
-    closePanel = undefined
   })
 }

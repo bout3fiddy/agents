@@ -817,6 +817,36 @@ export class HandoffStore {
     }
   }
 
+  /**
+   * This conversation's own recent requests to other projects, for display. Only the request
+   * receipt is read: the destination's job store and transcripts stay private to it.
+   */
+  outgoing(source: string, session: string, limit = 8) {
+    invariant(limit > 0 && limit <= 32, 'Outgoing request display is bounded')
+    const rows = this.db
+      .prepare(
+        `SELECT r.id,r.intent,r.brief,r.state,r.reply,r.job,r.token AS sent,p.* FROM requests r
+        JOIN projects p ON p.name=r.dest WHERE r.source=? AND r.session=?
+        ORDER BY r.rowid DESC LIMIT ?`,
+      )
+      .all(source, session, limit) as (Project & Request & { sent: string })[]
+    const now = this.now()
+    return rows.map((r) => {
+      const online = live(r, now)
+      const offline = !online || r.sent !== r.token
+      return {
+        id: r.id,
+        destination: projectName(r),
+        intent: r.intent,
+        brief: r.brief.slice(0, 400),
+        state: offline && ['queued', 'handling'].includes(r.state) ? 'interrupted' : r.state,
+        receiver: online ? (r.ready ? 'live' : 'starting') : 'offline',
+        job: r.job || undefined,
+        reply: r.reply.slice(0, 2000) || undefined,
+      }
+    })
+  }
+
   private recoverBuilds(source: string, session: string, start: StartReceiver) {
     const routes = this.db
       .prepare(

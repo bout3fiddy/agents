@@ -38,8 +38,9 @@ import { readJson, StateStore } from './state.ts'
 import { sweepTemporary } from './temp.ts'
 import type { LiveWorkerInfo, LiveWorkerState } from './worker-live.ts'
 import { WorkerMailbox } from './worker-mailbox.ts'
+import { jobOutcomeType } from './sidebar-notices.ts'
 
-export const outcomeType = 'pi-job-outcome'
+export const outcomeType = jobOutcomeType
 const openType = 'pi-open-jobs'
 const nudgeType = 'pi-job-nudge'
 const stopType = 'pi-stop-check'
@@ -214,7 +215,9 @@ function outcomeMessage(jobs: Job[], events: JobEvent[]) {
   return {
     type: 'custom_message' as const,
     customType: outcomeType,
-    display: false,
+
+    // The model reads the guidance and JSON; the terminal shows a friendly card instead.
+    display: true,
     content:
       'Background job outcome. A done job passed the checks the host ran on exactly this ' +
       'result, and an apply delivery is already in the checkout: do not rerun its checks. ' +
