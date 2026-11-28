@@ -3,8 +3,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { HandoffStore, type StartReceiver } from './handoff-store.ts'
 import { handleRequest, type HandleRequest } from './handoff-session.ts'
-import { outcome } from './handoff-disposition.ts'
-import { readJobRecords } from './job-store.ts'
+import { blockerKind, readJobRecords } from './job-store.ts'
 import { jobStore } from './job-tools.ts'
 import { capturePiHost } from './pi-host.ts'
 
@@ -47,6 +46,7 @@ export function installedReceiver(wrapper = capturePiHost().wrapper): StartRecei
 
 /** A tick never waits on a model. A foreground conversation can be busy while mail is served. */
 export class Receiver {
+  recoveryFull = false
   private handling?: Promise<void>
   private records: ReturnType<typeof readJobRecords>
   private readonly controller = new AbortController()
@@ -63,15 +63,34 @@ export class Receiver {
       return false
     }
 
+    this.recoveryFull = false
+    const linked = this.mail.controlledRequests(this.name)
+
+    if (linked.length) {
+      const store = jobStore(this.root)
+      const requests = new Map(linked.map((row) => [row.id, row.job]))
+
+      for (const job of store.pendingControls(this.root, [...requests.values()])) {
+        if (requests.get(job.session) === job.id) {
+          store.projectControl(job.id, (current, revision) => {
+            const delivered = this.mail.followControl(
+              this.name,
+              job.session,
+              job.id,
+              revision,
+              current.result.replacement,
+            )
+            this.recoveryFull ||= delivered === false
+            return delivered
+          })
+        }
+      }
+    }
+
     // An adopted job belongs to another execution. Never reconcile, fail or answer it here.
     for (const item of this.mail.observations(this.name)) {
       this.records ??= readJobRecords(this.root)
-      const job = this.records?.observed(item.job)
-
-      if (job?.status !== 'running' && job?.status !== 'queued') {
-        const result = outcome(job)
-        this.mail.settleObservation(item.id, result.state, result.reply)
-      }
+      this.mail.settleObservation(item.id, () => this.records?.observed(item.job))
     }
 
     const jobs = this.mail.jobs(this.name)
@@ -91,25 +110,35 @@ export class Receiver {
 
         job = store.reconcile(Date.now(), [job])[0] ?? job
 
-        if (job.status === 'needs_attention' && job.result.question && !job.cancellation) {
+        if (job.status !== 'running' && job.status !== 'queued') {
+          store.observeStopped(job.id, (current) => {
+            if (
+              current.status === 'needs_attention' &&
+              blockerKind(current) === 'needs local guidance' &&
+              !current.cancellation
+            ) {
+              this.mail.markWaiting(item.id)
+              return
+            }
 
-          // A pending human decision does not settle the request or hold up the next handoff.
-          this.mail.markWaiting(item.id)
-          continue
-        } else if (job.status !== 'running' && job.status !== 'queued') {
-          const checks = job.status === 'needs_attention' && job.result.checks
-          const summary = job.summary || job.error || 'Inspect the destination job.'
-          const reply = [`${job.status}: ${summary}`]
+            const checks = current.status === 'needs_attention' && current.result.checks
+            const summary = current.summary || current.error || 'Inspect the destination job.'
+            const reply = [`${current.status}: ${summary}`]
 
-          if (checks && checks.length) {
-            reply.push(
-              `Recorded checks: ${checks.map((c) => `${c.check}: ${c.status}`).join(', ')}`,
+            if (checks && checks.length) {
+              reply.push(
+                `Recorded checks: ${checks.map((c) => `${c.check}: ${c.status}`).join(', ')}`,
+              )
+            }
+
+            this.mail.finish(
+              item.id,
+              current.status === 'done' ? 'done' : 'failed',
+              reply.join('\n'),
             )
-          }
-
-          this.mail.finish(item.id, job.status === 'done' ? 'done' : 'failed', reply.join('\n'))
+          })
         } else if (job.status === 'queued' && Date.now() - Date.parse(job.updatedAt) > 60_000) {
-          store.failUnclaimed(job.id)
+          store.failUnclaimed(job.id, job.result.attempt)
         } else {
           this.mail.resumeJob(item.id)
           working = true

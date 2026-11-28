@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs'
 import { readdir, realpath } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { Type, type Static } from 'typebox'
@@ -21,9 +22,17 @@ import { liveSession } from './delivery.ts'
 import { requireDependencies } from './dependencies.ts'
 import { structuredResult } from './file-tools.ts'
 import { freshBootstrapRoot, hostFileAllowed, workerHandoff } from './host-file-routing.ts'
+import { identity } from './handoff-store.ts'
+import {
+  controlSelection,
+  humanJobControl,
+  jobSelection,
+  type HumanJobControl,
+} from './job-human-control.ts'
 import { validBranch } from './job-git.ts'
 import { launchJob, type Launcher } from './job-runner.ts'
 import {
+  blockerKind,
   jobDirectory,
   jobLabel,
   JobStore,
@@ -223,6 +232,27 @@ export function footerJob(job: Job): string {
 }
 
 function outcomeMessage(jobs: Job[], events: JobEvent[]) {
+  const session = events[0]?.session
+  const local = jobs.filter((job) => job.session === session)
+  const followed = jobs.filter((job) => job.session !== session)
+  const notices = followed.map((job) => ({
+    id: jobLabel(job),
+    title: job.spec.title,
+    status: job.status,
+    round: job.round,
+    blocker: job.status === 'needs_attention' ? blockerKind(job) : undefined,
+    decisionNeeded:
+      job.status === 'needs_attention' && blockerKind(job) === 'needs local guidance'
+        ? (job.result.question ?? job.summary)?.slice(0, 1000)
+        : undefined,
+    commit: job.head,
+  }))
+  const notice = notices.length
+    ? 'Followed checkout jobs (status only). Read job_status for details. ' +
+      'Do not start replacement work, retry or perform host actions on a notification. ' +
+      'A local user can resume a stopped job here by title with guidance.\n' +
+      JSON.stringify(notices)
+    : ''
   return {
     type: 'custom_message' as const,
     customType: outcomeType,
@@ -230,15 +260,19 @@ function outcomeMessage(jobs: Job[], events: JobEvent[]) {
     // The model reads the guidance and JSON; the terminal shows a friendly card instead.
     display: true,
     content:
-      'Background job outcome. A done job passed the checks the host ran on exactly this ' +
-      'result, and an apply delivery is already in the checkout: do not rerun its checks. ' +
-      'Tell the user what they can now use or must decide, briefly. For needs_attention read ' +
-      'the error: do host-only actions yourself, then job_retry with guidance, or job_close ' +
-      'with the reason if you resolved it another way. For cancelled jobs, read the stop ' +
-      'reason. Respect a user stop: never restart it without a new request. Otherwise retry ' +
-      'with guidance if the same assignment should continue.\n' +
-      JSON.stringify(jobs.map(jobView)),
-    details: { events: events.map(eventKey) },
+      'Background job outcome. ' +
+      notice +
+      (local.length
+        ? ' A done job passed the checks the host ran on exactly this ' +
+          'result, and an apply delivery is already in the checkout: do not rerun its checks. ' +
+          'Tell the user what they can now use or must decide, briefly. For needs_attention read ' +
+          'the error: do host-only actions yourself, then job_retry with guidance, or job_close ' +
+          'with the reason if you resolved it another way. For cancelled jobs, read the stop ' +
+          'reason. Respect a user stop: never restart it without a new request. Otherwise retry ' +
+          'with guidance if the same assignment should continue.\n' +
+          JSON.stringify(local.map(jobView))
+        : ''),
+    details: { events: events.map(eventKey), followedOnly: !local.length },
   }
 }
 
@@ -251,16 +285,19 @@ class JobFeed {
   current: ExtensionContext | undefined
   private closed = false
   private timer: ReturnType<typeof setInterval> | undefined
-  private offered = { key: '', at: 0 }
+  private offered = { key: '', at: 0, attempts: 0 }
 
   constructor(
     private readonly pi: ExtensionAPI,
     private readonly retryMs: number,
   ) {}
 
-  open(ctx: ExtensionContext) {
+  open(ctx: ExtensionContext, tickMs: number) {
+    this.close()
     this.closed = false
     this.current = ctx
+    this.offered = { key: '', at: 0, attempts: 0 }
+    this.observe(tickMs)
   }
 
   close() {
@@ -278,7 +315,7 @@ class JobFeed {
   }
 
   /** Outcomes of this session not yet in its transcript, and the status line of its jobs. */
-  private pending(ctx: ExtensionContext) {
+  private pending(ctx: ExtensionContext, idle: boolean) {
     const session = this.closed ? undefined : liveSession(ctx)
 
     if (session === undefined) {
@@ -296,7 +333,7 @@ class JobFeed {
             : [],
         ),
     )
-    const events = store.pendingEvents(session)
+    const { events, jobs: snapshot } = store.pendingOutcomes(session, realpathSync(ctx.cwd))
     const delivered = (event: JobEvent) => persisted.has(eventKey(event))
     store.acknowledge(events.filter(delivered).map((event) => event.id))
     const fresh = events.filter((event) => !delivered(event))
@@ -305,11 +342,12 @@ class JobFeed {
       .filter((job) => job.status !== 'needs_attention')
       .map(footerJob)
     ctx.ui.setStatus('pi-jobs', active.length ? 'Jobs · ' + active.join(' · ') : undefined)
-    return fresh.length
-      ? {
-          events: fresh,
-          jobs: [...new Set(fresh.map((event) => event.job))].map((id) => store.get(id)),
-        }
+    const jobs = [...new Set(fresh.map((event) => event.job))].map((id) => snapshot.get(id)!)
+    const origin = jobs.filter((job) => job.session === session)
+    const selected = origin.length || !idle ? origin : jobs
+    const ids = new Set(selected.map((job) => job.id))
+    return selected.length
+      ? { events: fresh.filter((event) => ids.has(event.job)), jobs: selected }
       : undefined
   }
 
@@ -320,14 +358,21 @@ class JobFeed {
         return
       }
 
-      const pending = this.pending(ctx)
+      const pending = this.pending(ctx, true)
       const key = pending?.events.map((event) => event.id).join(',') ?? ''
 
       if (!pending || (key === this.offered.key && Date.now() - this.offered.at < this.retryMs)) {
         return
       }
 
-      this.offered = { key, at: Date.now() }
+      const attempts = key === this.offered.key ? this.offered.attempts : 0
+
+      if (pending.jobs[0]?.session !== liveSession(ctx) && attempts >= 5) {
+        ctx.ui.setStatus('pi-jobs', 'Followed outcome pending. See /jobs or reopen this chat.')
+        return
+      }
+
+      this.offered = { key, at: Date.now(), attempts: attempts + 1 }
       this.pi.sendMessage(outcomeMessage(pending.jobs, pending.events), {
         triggerTurn: true,
         deliverAs: 'followUp',
@@ -350,13 +395,17 @@ class JobFeed {
       return undefined
     }
 
-    const pending = this.pending(ctx)
+    const pending = this.pending(ctx, false)
 
     if (!pending) {
       return undefined
     }
 
-    this.offered = { key: pending.events.map((item) => item.id).join(','), at: Date.now() }
+    this.offered = {
+      key: pending.events.map((item) => item.id).join(','),
+      at: Date.now(),
+      attempts: 0,
+    }
     return {
       entries: [...event.entries, outcomeMessage(pending.jobs, pending.events)],
       ...(event.context.pendingMessages.length ? {} : { continue: true }),
@@ -533,16 +582,6 @@ async function hostWriteBlock(
   return undefined
 }
 
-function ownedJob(store: JobStore, id: string, ctx: ExtensionContext) {
-  const job = store.get(id)
-
-  if (job.session !== ctx.sessionManager.getSessionId()) {
-    throw new Error(`Job ${jobLabel(job)} belongs to another session. Nothing changed.`)
-  }
-
-  return job
-}
-
 function afterCancel(job: Job): string {
   if (job.status === 'running') {
     return 'Stop requested. Wait for the automatic outcome; do not poll or retry yet.'
@@ -576,7 +615,7 @@ export async function startScopedJob(
     {
       root,
       session,
-      spec: specFor(input, model),
+      spec: { ...specFor(input, model), checkoutIdentity: identity(root) },
       key: input.key,
     },
     link,
@@ -594,7 +633,7 @@ export async function startScopedJob(
   return job
 }
 
-function registerTools(pi: ExtensionAPI, launch: Launcher) {
+function registerTools(pi: ExtensionAPI, launch: Launcher, human: HumanJobControl) {
   pi.registerTool({
     name: 'job_start',
     outputSchema: jobOutput,
@@ -639,17 +678,26 @@ function registerTools(pi: ExtensionAPI, launch: Launcher) {
       'Read one job, with the output of its failed checks, or the recent jobs of this ' +
       'repository. This is a record lookup; outcomes are delivered without it.',
     parameters: Type.Object({
-      id: Type.Optional(Type.String({ description: 'Job such as j12. Omit to list.' })),
+      id: Type.Optional(Type.String({ description: 'Exact job title or label. Omit to list.' })),
+      stopped: Type.Optional(Type.Boolean({ description: 'List stopped jobs of this checkout.' })),
     }),
-    async execute(_id, { id }, _signal, _update, ctx) {
+    async execute(_id, { id, stopped }, _signal, _update, ctx) {
       const store = jobStore(ctx.cwd)
-      store.reconcile()
+      const root = await realpath(ctx.cwd)
+      store.reconcile(Date.now(), store.list({ root, open: true }))
 
       if (!id) {
-        return structuredResult({ jobs: store.list({ limit: 30 }).map(jobView) })
+        return structuredResult({
+          jobs: store.list({ root, stopped, limit: 30 }).map(jobView),
+        })
       }
 
-      const job = store.get(id)
+      const job = store.target(root, id) ?? store.get(id)
+
+      if (job.root !== root && job.session !== liveSession(ctx)) {
+        throw new Error('Job belongs to another checkout.')
+      }
+
       const receipts =
         (await readJson<Receipt[]>(join(jobDirectory(store, job.id), 'receipts.json'))) ?? []
       const failed = receipts.filter((receipt) => receipt.status !== 'passed').map(receiptView)
@@ -669,7 +717,19 @@ function registerTools(pi: ExtensionAPI, launch: Launcher) {
     }),
     async execute(_id, { id, text }, _signal, _update, ctx) {
       const store = jobStore(ctx.cwd)
-      const job = ownedJob(store, id, ctx)
+      const job = store.get(id)
+
+      if (job.session !== liveSession(ctx)) {
+        human.apply(ctx, store, job, 'message', text, (selected) => {
+          if (!['queued', 'running'].includes(selected.status) || selected.cancellation) {
+            throw new Error('This job is not accepting guidance.')
+          }
+
+          store.addMessage(selected.id, text)
+          return selected
+        })
+        return structuredResult({ id: jobLabel(job), delivery: 'held for the next round' })
+      }
 
       if (job.status !== 'queued' && job.status !== 'running') {
         throw new Error(`Job ${jobLabel(job)} is ${job.status}; use job_retry with guidance`)
@@ -695,7 +755,8 @@ function registerTools(pi: ExtensionAPI, launch: Launcher) {
     outputSchema: jobOutput,
     label: 'Stop background job',
     description:
-      'Stop a queued or running job of this session. Give the reason. A running stop is ' +
+      'Stop a queued or running job. Other origins require explicit local Cancel TITLE. ' +
+      'Give the reason. A running stop is ' +
       'pending until its outcome arrives. Completed delivery is not undone.',
     parameters: Type.Object(
       {
@@ -706,7 +767,13 @@ function registerTools(pi: ExtensionAPI, launch: Launcher) {
     ),
     async execute(_id, { id, reason }, _signal, _update, ctx) {
       const store = jobStore(ctx.cwd)
-      const job = store.requestCancel(ownedJob(store, id, ctx).id, reason)
+      const previous = store.get(id)
+      const job =
+        previous.session === liveSession(ctx) && !human.targeted(previous, 'cancel')
+          ? store.requestCancel(previous.id, reason)
+          : human.apply(ctx, store, previous, 'cancel', reason, (selected) =>
+              store.requestCancel(selected.id),
+            )
       return structuredResult({ ...jobView(job), next: afterCancel(job) })
     },
   })
@@ -715,7 +782,8 @@ function registerTools(pi: ExtensionAPI, launch: Launcher) {
     outputSchema: jobOutput,
     label: 'Retry stopped job',
     description:
-      'Restart this session’s needs_attention or cancelled job from its last checkpoint. ' +
+      'Resume from the last checkpoint. Another origin requires local interactive input: ' +
+      'Resume TITLE: exact guidance. Pass that guidance verbatim. ' +
       'Supply guidance, not a new brief. Respect a user stop unless the user asks to resume.',
     parameters: Type.Object(
       {
@@ -726,12 +794,23 @@ function registerTools(pi: ExtensionAPI, launch: Launcher) {
     ),
     async execute(_id, { id, guidance }, _signal, _update, ctx) {
       const store = jobStore(ctx.cwd)
-      const previous = ownedJob(store, id, ctx)
-      const latest = ctx.sessionManager
-        .getBranch()
-        .findLast((entry) => entry.type === 'message' && entry.message.role === 'user')
-      const job = store.requeue(previous.id, guidance, latest ? Date.parse(latest.timestamp) : 0)
-      await launch(store, job.id)
+      const previous = store.get(id)
+      const job =
+        previous.session === liveSession(ctx) &&
+        previous.cancellation?.by !== 'user' &&
+        !human.targeted(previous, 'retry')
+          ? store.requeue(previous.id, guidance)
+          : human.apply(ctx, store, previous, 'retry', guidance, (selected) =>
+              store.requeue(selected.id, guidance, true),
+            )
+
+      try {
+        await launch(store, job.id, job.result.attempt)
+      } catch (error) {
+        store.failUnclaimed(job.id, job.result.attempt)
+        throw error
+      }
+
       return structuredResult({ ...jobView(job), next: 'The outcome arrives automatically.' })
     },
   })
@@ -741,22 +820,35 @@ function registerTools(pi: ExtensionAPI, launch: Launcher) {
     label: 'Close stopped job',
     description:
       'Close a needs_attention job that will not be retried, with the reason: it was resolved ' +
-      'another way, or the user decided against it. The user is shown the closure.',
+      'another way, or the user decided against it. A local Supersede TITLE with TITLE ' +
+      'request selects a separate replacement. Closing never launches work.',
     parameters: Type.Object({
       id: Type.String(),
       reason: Type.String({ minLength: 1, maxLength: 1000 }),
+      replacement: Type.Optional(
+        Type.String({ description: 'Explicitly selected replacement job.' }),
+      ),
     }),
-    async execute(_id, { id, reason }, _signal, _update, ctx) {
+    async execute(_id, { id, reason, replacement }, _signal, _update, ctx) {
       const store = jobStore(ctx.cwd)
-      const job = ownedJob(store, id, ctx)
+      const job = store.get(id)
+      const closed =
+        job.session === liveSession(ctx) && !replacement && !human.targeted(job, 'close')
+          ? store.closeStopped(job.id, reason)
+          : human.apply(
+              ctx,
+              store,
+              job,
+              replacement ? 'supersede' : 'close',
+              reason,
+              (selected, target) => {
+                if (replacement && target?.id !== store.get(replacement).id) {
+                  throw new Error('The user selected a different replacement.')
+                }
 
-      if (job.status !== 'needs_attention') {
-        throw new Error(
-          `Job ${jobLabel(job)} is ${job.status}. Only a needs_attention job can be closed.`,
-        )
-      }
-
-      const closed = store.update(job.id, { status: 'closed', phase: 'closed', summary: reason })
+                return store.closeStopped(selected.id, reason, target)
+              },
+            )
       ctx.ui.notify(`Job ${jobLabel(job)} (${job.spec.title}) closed: ${reason}`, 'info')
       return structuredResult(jobView(closed))
     },
@@ -769,19 +861,66 @@ function describe(job: Job): string {
 }
 
 /** The user's repository-wide controls are independent of model session ownership. */
-function registerCommand(pi: ExtensionAPI) {
+function registerCommand(pi: ExtensionAPI, options: JobOptions) {
   pi.registerCommand('jobs', {
-    description: 'Show jobs; "/jobs jN" for one in full, "/jobs cancel jN" to stop it',
+    description: 'Show checkout jobs; "/jobs jN" for one in full, "/jobs cancel jN" to stop it',
     async handler(args, ctx) {
       const store = jobStore(ctx.cwd)
       const [first, second] = args.trim().split(/\s+/)
+      const root = await realpath(ctx.cwd)
+      const selected = (ref: string) => {
+        const job = store.get(ref)
+
+        if (job.root !== root) {
+          throw new Error('Job belongs to another checkout.')
+        }
+
+        return job
+      }
 
       try {
-        if (!first) {
-          const jobs = store.list({ limit: 20 })
+        if (!first || first === 'stopped') {
+          const jobs = store.list({ root, stopped: first === 'stopped', limit: 20 })
           ctx.ui.notify(jobs.length ? jobs.map(describe).join('\n') : 'No jobs yet.', 'info')
         } else if (first === 'cancel' && second) {
-          const job = store.requestCancel(store.get(second).id)
+          const target = selected(second)
+          const session = liveSession(ctx)
+          let job: Job
+
+          if (target.session === session) {
+            job = store.requestCancel(target.id)
+          } else {
+            if (
+              !session ||
+              ctx.mode !== 'tui' ||
+              !ctx.hasUI ||
+              process.env.PI_HARNESS_WORKER ||
+              root !== (await realpath(options.launchRoot ?? process.cwd()))
+            ) {
+              throw new Error('Cross-session cancellation requires the local interactive checkout.')
+            }
+
+            const grant = jobSelection(
+              `Cancel ${jobLabel(target)}`,
+              store,
+              root,
+              session,
+              options.agentDir,
+            )
+            const title = `Stop ${jobLabel(target)} (${target.spec.title})?`
+
+            if (
+              !grant ||
+              !(await ctx.ui.confirm(title, 'Work already delivered is not undone.')) ||
+              session !== liveSession(ctx) ||
+              identity(root) !== grant.identity
+            ) {
+              return
+            }
+
+            job = controlSelection(store, grant, options.agentDir, (j) => store.requestCancel(j.id))
+          }
+
           ctx.ui.notify(
             job.status === 'running'
               ? `Stopping ${jobLabel(job)}; its work so far is kept.`
@@ -789,7 +928,7 @@ function registerCommand(pi: ExtensionAPI) {
             'info',
           )
         } else if (!second) {
-          ctx.ui.notify(JSON.stringify(jobView(store.get(first)), null, 2), 'info')
+          ctx.ui.notify(JSON.stringify(jobView(selected(first)), null, 2), 'info')
         } else {
           ctx.ui.notify('Usage: /jobs, /jobs jN or /jobs cancel jN. Nothing changed.', 'warning')
         }
@@ -800,7 +939,13 @@ function registerCommand(pi: ExtensionAPI) {
   })
 }
 
-export type JobOptions = { launch?: Launcher; tickMs?: number; retryMs?: number }
+export type JobOptions = {
+  launch?: Launcher
+  tickMs?: number
+  retryMs?: number
+  launchRoot?: string
+  agentDir?: string
+}
 
 export function registerJobs(
   pi: ExtensionAPI,
@@ -810,7 +955,7 @@ export function registerJobs(
   const feed = new JobFeed(pi, options.retryMs ?? 10000)
   let bootstrapRoot: string | undefined
   pi.on('session_start', (_event, ctx) => {
-    feed.open(ctx)
+    feed.open(ctx, options.tickMs ?? 1000)
     void sweepTemporary().catch(() => {})
   })
   pi.on('session_shutdown', () => feed.close())
@@ -837,15 +982,34 @@ export function registerJobs(
   })
 
   // Local outcomes still get their normal idle wake; a peer turn cannot act on them.
-  pi.on('turn_end', (event, ctx) => (decidingBuild() ? undefined : feed.boundary(event, ctx)))
+  let statusOnly = false
+  pi.on('turn_end', (event, ctx) =>
+    decidingBuild() || statusOnly ? undefined : feed.boundary(event, ctx),
+  )
   pi.on('agent_before_settle', (event, ctx) =>
-    decidingBuild()
+    decidingBuild() || statusOnly
       ? undefined
       : (feed.boundary(event, ctx) ?? emptyAnswer(event) ?? stopCheck(event, ctx)),
   )
   pi.on('agent_settled', (_event, ctx) => feed.idle(ctx))
   pi.on('tool_call', (event, ctx) => hostWriteBlock(event, ctx, bootstrapRoot))
-  feed.observe(options.tickMs ?? 1000)
-  registerTools(pi, options.launch ?? launchJob)
-  registerCommand(pi)
+  pi.on('before_agent_start', (event) => {
+    statusOnly =
+      event.messageType === 'custom' &&
+      event.message.customType === outcomeType &&
+      Boolean((event.message.details as { followedOnly?: boolean } | undefined)?.followedOnly)
+  })
+  pi.on('tool_call', (event) => {
+    if (statusOnly && !['codemode', 'job_status', 'project_incoming'].includes(event.toolName)) {
+      return { block: true, reason: 'A followed job notification is read-only.' }
+    }
+
+    return undefined
+  })
+  registerTools(
+    pi,
+    options.launch ?? launchJob,
+    humanJobControl(pi, jobStore, options.launchRoot ?? process.cwd(), options.agentDir),
+  )
+  registerCommand(pi, options)
 }

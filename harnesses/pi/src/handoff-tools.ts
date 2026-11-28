@@ -358,13 +358,21 @@ export function registerHandoffs(
             id: next.id,
             ...(reply && {
               destination: reply.destination,
+              ...(reply.recoveryOf && { recoveryOf: reply.recoveryOf }),
               state: reply.state,
               receiver: reply.receiver,
               ...(reply.job && { job: reply.job }),
               ...(reply.reply && { reply: reply.reply.slice(0, 2000) }),
             }),
           },
-          content: `Project request ${next.id} settled. Use project_status and report its result.`,
+          content: [
+            `Project request ${next.id} settled.`,
+            reply?.recoveryOf &&
+              `Linked outcome for ${reply.recoveryOf}; its original reply is unchanged.`,
+            'Use project_status and report the result.',
+          ]
+            .filter(Boolean)
+            .join(' '),
         },
         { triggerTurn: true },
       )
@@ -454,6 +462,7 @@ export function registerHandoffs(
 
     origin = launchOrigin(launched, agentDir)
     let displayError = ''
+    let reportedFull = false
     const tick = () => {
       try {
         const session = liveSession(ctx)
@@ -485,6 +494,16 @@ export function registerHandoffs(
             )
             inbox.refresh()
             publishOutgoing(session, receiver)
+
+            if (reportedFull !== receiver.recoveryFull) {
+              ctx.ui.setStatus(
+                'project-recovery',
+                receiver.recoveryFull
+                  ? 'Mailbox full. Collect terminal requests to deliver the pending recovery.'
+                  : undefined,
+              )
+              reportedFull = receiver.recoveryFull
+            }
 
             if (inbox.offer(pi)) {
               return

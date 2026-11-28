@@ -169,6 +169,81 @@ test('a retry before feed delivery supersedes only the retried outcome', async (
   assert.throws(() => jobs.requeue(id), /is done/)
 })
 
+test('retry without replacement guidance keeps the queued decision exactly once', async (t) => {
+  const { base, jobs } = await store(t)
+  const { id } = jobs.create({ root: base, session: 'origin', spec })
+  jobs.finish(id, 'needs_attention')
+  jobs.addMessage(id, 'Use the local decision.')
+  jobs.requeue(id)
+  assert.deepEqual(jobs.takeMessages(id), ['Use the local decision.'])
+  assert.deepEqual(jobs.takeMessages(id), [])
+})
+
+test('two controllers cannot resume and supersede the same checkpoint', async (t) => {
+  const { base, jobs } = await store(t)
+  const peer = new JobStore(base, jobs.directory)
+  t.after(() => peer.close())
+  const replacement = jobs.create({ root: base, session: 'local', spec })
+
+  const seed = Number(process.env.PI_TEST_RECOVERY_SEED ?? 31)
+  let state = seed >>> 0
+
+  for (let schedule = 0; schedule < 12; schedule++) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    const winner = ['resume', 'supersede', 'cancel'][(schedule + seed) % 3]
+    const job = jobs.finish(
+      jobs.create({ root: base, session: 'background', spec }).id,
+      'needs_attention',
+    )
+    const seen = jobs.fence(job)
+    const resume = () => jobs.control(job.id, 'a', seen, (j) => jobs.requeue(j.id, 'New decision'))
+    const supersede = () =>
+      peer.control(job.id, 'b', seen, (j) =>
+        peer.closeStopped(j.id, 'Use the selected replacement', replacement),
+      )
+
+    const cancel = () => peer.control(job.id, 'c', seen, (j) => peer.requestCancel(j.id))
+    jobs.addMessage(job.id, 'Undelivered old guidance')
+
+    if (state & 2) {
+      jobs.acknowledge(jobs.pendingEvents(job.session).map((event) => event.id))
+    }
+
+    if (winner === 'resume') {
+      const queued = resume()
+      assert.throws(supersede, /changed/)
+      assert.equal(
+        peer.claim(job.id, process.pid, ''),
+        false,
+        'stale runner cannot claim new attempt',
+      )
+      assert.equal(peer.failUnclaimed(job.id, '').status, 'queued')
+      assert.equal(peer.claim(job.id, process.pid, queued.result.attempt), true)
+      assert.deepEqual(peer.takeMessages(job.id), ['New decision'])
+      peer.requestCancel(job.id)
+      assert.equal(jobs.finish(job.id, 'needs_attention').status, 'cancelled')
+      assert.throws(resume, /changed/)
+      assert.equal(peer.pendingEvents('a').filter((event) => event.job === job.id).length, 1)
+    } else if (winner === 'supersede') {
+      const closed = supersede()
+      assert.equal(closed.result.replacement, replacement.id)
+      assert.throws(resume, /changed/)
+      assert.throws(supersede, /changed/)
+      assert.deepEqual(jobs.takeMessages(job.id), ['Undelivered old guidance'])
+      assert.equal(peer.pendingEvents('b').filter((event) => event.job === job.id).length, 1)
+    } else {
+      assert.equal(cancel().cancellation?.by, 'user')
+      assert.throws(() => jobs.requeue(job.id), /user stopped/)
+    }
+
+    for (const stale of state & 1 ? [cancel, resume, supersede] : [supersede, resume, cancel]) {
+      assert.throws(stale, /changed/, `seed ${seed}, schedule ${schedule}`)
+    }
+
+    assert.deepEqual(jobs.get(replacement.id), replacement)
+  }
+})
+
 test('guidance is handed to a round exactly once', async (t) => {
   const { base, jobs } = await store(t)
   const job = jobs.create({ root: base, session: 's1', spec })

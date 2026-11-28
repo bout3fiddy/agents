@@ -166,6 +166,20 @@ without needing another user turn. The retry keeps the brief, model, scope and l
 execution policy is read again at launch. If you asked to stop, it must not restart without a new
 request. You can still use `/jobs cancel j12` yourself. Workers have neither control.
 
+A stopped job is not tied to the lifetime of its original chat. From an interactive chat launched in
+the **same checkout**, use the exact job title (or its displayed label):
+
+- `Resume Catalog edition: Use ISBN-13` continues that job from its checkpoint with your guidance.
+- `Guide Catalog edition: Keep the existing index` holds your message for the next worker round.
+- `Cancel Catalog edition` requests a user stop; `Close Catalog edition: No longer needed` closes
+  stopped work without delivery.
+- `Supersede Catalog edition with Local catalog` closes the stopped job and records the separate,
+  explicitly named replacement. Neither job is launched. This is not verification of the original.
+
+Only an unambiguous title is accepted. A status question, peer brief, notification or stale
+selection cannot authorize another chat to act. The origin remains the return address; the
+controlling chat also gets the outcome. No change to trust, scope or required checks is implied.
+
 A job that stops is `needs_attention` with the reason: a blocked worker and the host actions it
 asked for, failing checks, an edit outside scope, a delivery conflict, or a runner that died. A dead
 runner is detected from its heartbeat, and a retry continues from the last recorded commit.

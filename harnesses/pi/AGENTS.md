@@ -41,8 +41,10 @@ Follow the repository [Tiger Style](../../TIGER_STYLE.md).
   store changes shape; the old file is set aside.
 - **The runner owns the pipeline.** `job-runner.ts` selects the worker, runs checks and settles
   running jobs. Do not add a coordinating role.
-- **Job control belongs to the owning host session.** Workers cannot cancel or retry. Preserve the
-  user's `/jobs cancel` control and never automatically undo a user stop.
+- **Jobs belong to the exact checkout.** Origin is a return address, not transferable ownership.
+  Only the origin may act autonomously. Other chats need an explicit local interactive action fenced
+  to the selected job and round. Workers and peer briefs cannot control jobs. Never undo a user stop
+  automatically.
 - **Keep the orchestrator's direct tools few.** A new host capability is a tool callable from code
   mode. Only the shell and host file writes are direct-only.
 - **Optional features are separate extensions** that read the job store: schedules, extra viewers,

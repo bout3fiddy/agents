@@ -102,14 +102,20 @@ the job runs in the background. The shared inbox shows a quiet count; nobody has
   or reopening a conversation does not restart a job. A linked conversation that is closed keeps its
   subscription; another destination conversation can still inspect it or move it. If somebody moved
   it while you were choosing, reopen the inbox to see the current row.
-- **Decision needed** means a worker stopped with a specific question. In the following
-  conversation, choose **Answer question** and type your answer. Pi resumes the same job from its
-  checkpoint with the original scope, isolation and checks. Moving the row or answering first
-  invalidates an open answer dialog. A missing dependency, failed check or cancelled job is not
-  automatically a question. The peer receives status, not control of the job.
+- **Decision needed** means a worker asked a question or reported a block needing local guidance. In
+  the following conversation, choose **Answer question** and type your answer. Pi resumes the same
+  job from its checkpoint with the original scope, isolation and checks. Moving the row or answering
+  first invalidates an open answer dialog. A missing dependency, failed check or cancelled job is
+  not automatically a question. The peer receives status, not control of the job.
 - Open the terminal row for the recorded result, check receipts and local result commit if present.
   Local completion is not proof of a merge or installation. The source receives the settled reply
-  through its usual notification.
+  through its usual notification. If the original request already returned a failure, Pi preserves
+  that receipt and sends a separately identified recovery or replacement outcome to the same source
+  conversation. A replacement reports its own checks, never approval of the original candidate.
+- The following chat receives a read-only stopped-job notice at an idle boundary. It can inspect the
+  record without changing anything. To give local guidance, use **Answer question** or the
+  exact-title [checkout job controls](../README.md). Either path checks that the conversation still
+  follows the request before applying the decision. No origin shell is required.
 
 ## If the handoff stops
 

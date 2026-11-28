@@ -42,6 +42,7 @@ export type JobSpec = {
 
   /** Host model in provider/model form, inherited by roles that do not name their own. */
   model: string
+  checkoutIdentity?: string
 }
 
 export const activeStatuses = ['queued', 'running'] as const
@@ -50,6 +51,9 @@ export type JobStatus =
 
 export type JobResult = {
   question?: string
+  replacement?: string
+  attempt?: string
+  databaseRequired?: boolean
   changed?: string[]
   checks?: { check: string; status: string }[]
   hostActions?: { capability: string; reason: string }[]
@@ -224,6 +228,9 @@ export class JobStore {
       CREATE TABLE IF NOT EXISTS messages(
         id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, text TEXT NOT NULL,
         at TEXT NOT NULL, taken_at TEXT);
+      CREATE INDEX IF NOT EXISTS event_revision ON events(job,type,id);
+      CREATE INDEX IF NOT EXISTS control_mail ON events(job)
+        WHERE type='control' AND acked_at='pending';
       PRAGMA user_version = ${schemaVersion};
       COMMIT;`)
     return db
@@ -236,12 +243,15 @@ export class JobStore {
   }
 
   /** One atomic change. A change made inside another joins the outer one. */
-  private transaction<T>(action: () => T): T {
+  private transaction<T>(
+    action: () => T,
+    begin: 'BEGIN IMMEDIATE' | 'BEGIN' = 'BEGIN IMMEDIATE',
+  ): T {
     if (this.db.isTransaction) {
       return action()
     }
 
-    this.db.exec('BEGIN IMMEDIATE')
+    this.db.exec(begin)
 
     try {
       const value = action()
@@ -329,6 +339,24 @@ export class JobStore {
     return rows.length === 1 ? toJob(rows[0] as Row) : undefined
   }
 
+  requestOrigin(job: Job) {
+    return Boolean(this.db.prepare('SELECT 1 FROM jobs WHERE id=? AND key=session').get(job.id))
+  }
+
+  target(root: string, name: string) {
+    if (/^j\d+$/i.test(name)) {
+      const job = this.find(name)
+      return job?.root === root ? job : undefined
+    }
+
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM jobs WHERE root=? AND json_extract(spec,'$.title')=? COLLATE NOCASE LIMIT 2",
+      )
+      .all(root, name)
+    return rows.length === 1 ? toJob(rows[0] as Row) : undefined
+  }
+
   get(reference: string): Job {
     const job = this.find(reference)
 
@@ -339,13 +367,30 @@ export class JobStore {
     return job
   }
 
-  list(filter: { session?: string; open?: boolean; limit?: number } = {}): Job[] {
+  list(
+    filter: {
+      root?: string
+      session?: string
+      open?: boolean
+      stopped?: boolean
+      limit?: number
+    } = {},
+  ): Job[] {
     const where: string[] = []
     const values: (string | number)[] = []
+
+    if (filter.root) {
+      where.push('root = ?')
+      values.push(filter.root)
+    }
 
     if (filter.session) {
       where.push('session = ?')
       values.push(filter.session)
+    }
+
+    if (filter.stopped) {
+      where.push("status IN ('needs_attention', 'cancelled')")
     }
 
     if (filter.open) {
@@ -367,7 +412,8 @@ export class JobStore {
 
     for (const [name, value] of Object.entries(patch)) {
       if (name === 'result') {
-        sets.push('result = ?')
+        sets.push(`result = json_patch(?, CASE WHEN json_extract(result,'$.databaseRequired')
+          THEN '{"databaseRequired":true}' ELSE '{}' END)`)
         values.push(JSON.stringify(value))
       } else {
         invariant(columns[name], `unknown job column ${name}`)
@@ -383,23 +429,24 @@ export class JobStore {
   }
 
   /** Fence a lost launch: a late runner can no longer claim it. A running job is untouched. */
-  failUnclaimed(id: string) {
+  failUnclaimed(id: string, attempt = '') {
     return this.transaction(() => {
       const job = this.get(id)
-      return job.status === 'queued'
+      return job.status === 'queued' && (job.result.attempt ?? '') === attempt
         ? this.finish(id, 'needs_attention', { error: 'Job launch did not complete.' })
         : job
     })
   }
 
   /** A runner takes a queued job. False when another runner, or a cancellation, got there first. */
-  claim(id: string, pid: number): boolean {
+  claim(id: string, pid: number, attempt = this.get(id).result.attempt ?? ''): boolean {
     const outcome = this.db
       .prepare(
         `UPDATE jobs SET status = 'running', phase = 'starting', pid = ?, heartbeat = ?,
-           error = NULL, updated_at = ? WHERE id = ? AND status = 'queued' AND cancel IS NULL`,
+           error = NULL, updated_at = ? WHERE id = ? AND status = 'queued' AND cancel IS NULL
+           AND coalesce(json_extract(result,'$.attempt'),'')=?`,
       )
-      .run(pid, Date.now(), new Date().toISOString(), id)
+      .run(pid, Date.now(), new Date().toISOString(), id, attempt)
     return Number(outcome.changes) === 1
   }
 
@@ -433,16 +480,217 @@ export class JobStore {
 
       const job = this.update(id, { ...patch, status, phase: status })
       this.db.prepare('UPDATE jobs SET pid = NULL WHERE id = ?').run(id)
-      this.db
-        .prepare("INSERT INTO events(job, session, type, at) VALUES (?, ?, 'outcome', ?)")
-        .run(id, job.session, new Date().toISOString())
+      this.publish(job)
       return this.get(id)
+    })
+  }
+
+  private publish(job: Job) {
+    const controller = this.db
+      .prepare("SELECT session FROM events WHERE job=? AND type='control' ORDER BY id DESC LIMIT 1")
+      .get(job.id)?.session
+    const insert = this.db.prepare(
+      "INSERT INTO events(job, session, type, at) VALUES (?, ?, 'outcome', ?)",
+    )
+    const at = new Date().toISOString()
+    const recipients = new Set([job.session])
+
+    if (typeof controller === 'string') {
+      recipients.add(controller)
+    }
+
+    const follows = this.db
+      .prepare("SELECT DISTINCT session FROM events WHERE job=? AND type='follow'")
+      .all(job.id)
+
+    for (const follow of follows) {
+      recipients.add(String(follow.session))
+    }
+
+    for (const session of recipients) {
+      insert.run(job.id, session, at)
+    }
+  }
+
+  /** A replacement subscription is notification only, never a controller grant. */
+  private followReplacement(target: Job, session: string) {
+    if (session === target.session) {
+      return
+    }
+
+    const rows = this.db
+      .prepare("SELECT session FROM events WHERE job=? AND type='follow'")
+      .all(target.id)
+
+    if (rows.some((row) => row.session === session)) {
+      return
+    }
+
+    if (rows.length >= 128) {
+      throw new Error('Replacement notification limit reached.')
+    }
+
+    const at = new Date().toISOString()
+    this.db
+      .prepare("INSERT INTO events(job,session,type,at,acked_at) VALUES(?,?,'follow',?,?)")
+      .run(target.id, session, at, at)
+
+    if (target.status === 'done') {
+      this.db
+        .prepare("INSERT INTO events(job,session,type,at) VALUES(?,?,'outcome',?)")
+        .run(target.id, session, at)
+    }
+  }
+
+  /** Copy a retained stop to its selected chat once, including after a receiver restart. */
+  offerStop(root: string, request: string, id: string, session: string) {
+    this.db
+      .prepare(
+        `INSERT INTO events(job, session, type, at)
+      SELECT j.id, ?, 'outcome', e.at FROM jobs j JOIN events e ON e.id=(
+        SELECT MAX(id) FROM events WHERE job=j.id AND session=j.session AND type='outcome')
+      WHERE j.root=? AND j.id=? AND j.session=? AND j.status='needs_attention'
+        AND NOT EXISTS(SELECT 1 FROM events WHERE job=j.id AND session=?
+          AND type='outcome' AND id>=e.id)`,
+      )
+      .run(session, root, id, request, session)
+  }
+
+  fence(job: Job) {
+    const revision = this.db
+      .prepare("SELECT MAX(id) AS n FROM events WHERE job=? AND (session=? OR type='control')")
+      .get(job.id, job.session)?.n
+    return JSON.stringify([
+      job.id,
+      job.round,
+      job.status,
+      job.result.attempt,
+      job.cancellation,
+      revision ?? 0,
+    ])
+  }
+
+  /** Commit the exact selection and its notification address together. Never change origin. */
+  control(id: string, session: string, fence: string, change: (job: Job) => Job) {
+    return this.transaction(() => {
+      const job = this.get(id)
+
+      if (this.fence(job) !== fence) {
+        throw new Error('The selected job changed. Inspect its current state before acting.')
+      }
+
+      const at = new Date().toISOString()
+      this.db
+        .prepare("INSERT INTO events(job,session,type,at,acked_at) VALUES(?,?,'control',?,?)")
+        .run(job.id, session, at, job.spec.isolation === 'required' ? 'pending' : at)
+      return change(job)
+    })
+  }
+
+  /** Serialize a stopped-job observation with changes made by other host processes. */
+  observeStopped(id: string, action: (job: Job) => void) {
+    this.transaction(() => {
+      const current = this.get(id)
+
+      if (current.status !== 'queued' && current.status !== 'running') {
+        action(current)
+      }
+    })
+  }
+
+  pendingControls(root: string, linked: string[]) {
+    invariant(linked.length <= 1024, 'Controls are bounded by retained mail')
+    return this.db
+      .prepare(
+        `SELECT DISTINCT j.id,j.session FROM events e JOIN jobs j ON e.job=j.id
+      WHERE e.type='control' AND e.acked_at='pending' AND j.root=?
+        AND j.id IN (SELECT value FROM json_each(?)) AND json_extract(spec,'$.isolation')='required'
+      LIMIT 1024`,
+      )
+      .all(root, JSON.stringify(linked)) as Pick<Job, 'id' | 'session'>[]
+  }
+
+  /** Lock order: job state, then mailbox. Replaying the mail insert uses the same event key. */
+  projectControl(id: string, publish: (job: Job, revision: number) => boolean | void) {
+    const pending = this.db.prepare(
+      "SELECT MAX(id) AS n FROM events WHERE job=? AND type='control' AND acked_at='pending'",
+    )
+
+    if (!pending.get(id)?.n) {
+      return
+    }
+
+    this.transaction(() => {
+      const revision = Number(pending.get(id)?.n)
+
+      if (!revision) {
+        return
+      }
+
+      if (publish(this.get(id), revision) === false) {
+        return
+      }
+
+      this.db
+        .prepare("UPDATE events SET acked_at=? WHERE job=? AND type='control' AND id<=?")
+        .run(new Date().toISOString(), id, revision)
+    })
+  }
+
+  closeStopped(id: string, reason: string, replacement?: Job) {
+    return this.transaction(() => {
+      const job = this.get(id)
+
+      if (job.status !== 'needs_attention') {
+        throw new Error(
+          `Job ${jobLabel(job)} is ${job.status}. Only a needs_attention job can be closed.`,
+        )
+      }
+
+      if (replacement) {
+        const target = this.get(replacement.id)
+
+        if (
+          job.root !== target.root ||
+          target.spec.mode !== job.spec.mode ||
+          this.requestOrigin(target) ||
+          !['queued', 'running', 'done'].includes(target.status) ||
+          target.cancellation
+        ) {
+          throw new Error('Replacement must be active or completed local work in this checkout.')
+        }
+
+        const controller = this.db
+          .prepare(
+            "SELECT session FROM events WHERE job=? AND type='control' ORDER BY id DESC LIMIT 1",
+          )
+          .get(id)?.session
+        invariant(typeof controller === 'string', 'Supersession requires a local selection')
+        this.followReplacement(target, controller)
+        this.followReplacement(target, job.session)
+      }
+
+      const closed = this.update(id, {
+        status: 'closed',
+        phase: 'closed',
+        summary: reason,
+        result: { ...job.result, ...(replacement && { replacement: replacement.id }) },
+      })
+      this.publish(closed)
+      return closed
     })
   }
 
   /** A destination human may answer only the decision they saw, never retry an arbitrary job.
    * Lock the job store before reading the mail link (same lock order as createOnce). */
-  answerDecision(root: string, request: string, round: number, answer: string, link: () => string) {
+  answerDecision(
+    root: string,
+    request: string,
+    round: number,
+    answer: string,
+    link: () => string,
+    viewer?: { session: string; fence: string },
+  ) {
     const text = answer.trim()
 
     if (!text || text.length > jobLimits.message) {
@@ -457,20 +705,27 @@ export class JobStore {
         job.id !== id ||
         job.root !== root ||
         job.session !== request ||
+        job.spec.isolation !== 'required' ||
+        !job.spec.writePaths.length ||
+        job.spec.writePaths.includes('**') ||
         job.round !== round ||
         job.status !== 'needs_attention' ||
         job.cancellation ||
-        !job.result.question
+        blockerKind(job) !== 'needs local guidance'
       ) {
         throw new Error('That job is not waiting for this answer')
       }
 
-      return this.requeue(job.id, text)
+      return viewer
+        ? this.control(job.id, viewer.session, viewer.fence, (selected) =>
+            this.requeue(selected.id, text),
+          )
+        : this.requeue(job.id, text)
     })
   }
 
   /** Put a stopped job back in the queue for another run from its latest commit. */
-  requeue(id: string, guidance?: string, lastUserAt = 0): Job {
+  requeue(id: string, guidance?: string, userAuthorized = false): Job {
     return this.transaction(() => {
       const job = this.get(id)
 
@@ -478,19 +733,25 @@ export class JobStore {
         throw new Error(`Job j${job.number} is ${job.status}; only a stopped job can be retried`)
       }
 
-      if (job.cancellation?.by === 'user' && !(lastUserAt > job.cancellation.at)) {
+      if (job.cancellation?.by === 'user' && !userAuthorized) {
         throw new Error('The user stopped this job; retry only on a new request from the user.')
       }
 
       // No old outcome may wake the host describing the new attempt as finished.
-      this.db.prepare('DELETE FROM events WHERE job = ? AND acked_at IS NULL').run(id)
+      this.db
+        .prepare("DELETE FROM events WHERE job = ? AND type = 'outcome' AND acked_at IS NULL")
+        .run(id)
       this.db.prepare('UPDATE jobs SET cancel = NULL, pid = NULL WHERE id = ?').run(id)
 
+      // A new decision supersedes pending guidance. Without one, keep the held decision.
       if (guidance) {
+        this.db
+          .prepare('UPDATE messages SET taken_at=? WHERE job=? AND taken_at IS NULL')
+          .run(new Date().toISOString(), id)
         this.addMessage(id, guidance)
       }
 
-      const result = { ...job.result }
+      const result = { ...job.result, attempt: randomUUID() }
       delete result.question
       return this.update(id, { status: 'queued', phase: 'queued', summary: undefined, result })
     })
@@ -503,7 +764,7 @@ export class JobStore {
       const manual = reason === undefined
       const active = job.status === 'queued' || job.status === 'running'
 
-      if (!active && !(manual && job.status === 'cancelled')) {
+      if (!active && !(manual && ['cancelled', 'needs_attention'].includes(job.status))) {
         return job
       }
 
@@ -526,7 +787,13 @@ export class JobStore {
         return this.finish(id, 'cancelled')
       }
 
-      return job.status === 'cancelled' ? this.update(id, { summary: why }) : this.get(id)
+      if (!active) {
+        const stopped = this.update(id, { status: 'cancelled', phase: 'cancelled', summary: why })
+        this.publish(stopped)
+        return stopped
+      }
+
+      return this.get(id)
     })
   }
 
@@ -537,7 +804,13 @@ export class JobStore {
     for (const job of candidates) {
       const silent = now - (job.heartbeat ?? Date.parse(job.updatedAt)) > jobLimits.staleMs
 
-      if (job.status === 'running' && silent && !(job.pid && processAlive(job.pid))) {
+      if (job.status === 'queued' && now - Date.parse(job.updatedAt) > 60_000) {
+        const stopped = this.failUnclaimed(job.id, job.result.attempt)
+
+        if (stopped.status === 'needs_attention') {
+          lost.push(stopped)
+        }
+      } else if (job.status === 'running' && silent && !(job.pid && processAlive(job.pid))) {
         this.transaction(() => {
           const current = this.get(job.id)
 
@@ -560,10 +833,25 @@ export class JobStore {
   }
 
   /** Outcomes a session has not yet been shown, oldest first. */
-  pendingEvents(session: string): JobEvent[] {
+  pendingEvents(session: string, root?: string): JobEvent[] {
     return this.db
-      .prepare('SELECT * FROM events WHERE session = ? AND acked_at IS NULL ORDER BY id')
-      .all(session) as JobEvent[]
+      .prepare(
+        `SELECT e.* FROM events e JOIN jobs j ON e.job=j.id WHERE e.session=? AND e.type='outcome'
+           AND e.acked_at IS NULL AND (? IS NULL OR j.root=? OR j.session=e.session)
+           ORDER BY e.id LIMIT 128`,
+      )
+      .all(session, root ?? null, root ?? null) as JobEvent[]
+  }
+
+  /** Freeze the event and its job state in one read snapshot, not across a concurrent retry. */
+  pendingOutcomes(session: string, root: string) {
+    return this.transaction(() => {
+      const events = this.pendingEvents(session, root)
+      const jobs = new Map(
+        [...new Set(events.map((event) => event.job))].map((id) => [id, this.get(id)] as const),
+      )
+      return { events, jobs }
+    }, 'BEGIN')
   }
 
   acknowledge(ids: number[]) {
@@ -578,9 +866,19 @@ export class JobStore {
 
   /** Guidance for a job with no worker to hand it to yet. The next round reads it. */
   addMessage(id: string, text: string) {
-    this.db
-      .prepare('INSERT INTO messages(job, text, at) VALUES (?, ?, ?)')
-      .run(id, text.slice(0, jobLimits.message), new Date().toISOString())
+    this.transaction(() => {
+      const full = this.db
+        .prepare('SELECT 1 FROM messages WHERE job=? AND taken_at IS NULL LIMIT 1 OFFSET 31')
+        .get(id)
+
+      if (full) {
+        throw new Error('Job guidance queue is full. Wait for the next worker round.')
+      }
+
+      this.db
+        .prepare('INSERT INTO messages(job, text, at) VALUES (?, ?, ?)')
+        .run(id, text.slice(0, jobLimits.message), new Date().toISOString())
+    })
   }
 
   takeMessages(id: string): string[] {
@@ -653,6 +951,25 @@ export function jobDirectory(store: JobStore, id: string): string {
   return join(store.directory, 'jobs', id)
 }
 
+export function blockerKind(job: Job) {
+  if (
+    job.result.hostActions?.some((action) => action.capability === 'host-only-check') &&
+    job.spec.isolation === 'required'
+  ) {
+    return 'unavailable under required isolation'
+  }
+
+  if (job.result.hostActions?.length) {
+    return 'host action required'
+  }
+
+  if (job.result.question || job.summary?.startsWith('Blocked:')) {
+    return 'needs local guidance'
+  }
+
+  return 'inspect retained failure'
+}
+
 /** What the host model is shown of a job: enough to decide the next step, nothing to re-derive. */
 export function jobView(job: Job) {
   return {
@@ -662,6 +979,7 @@ export function jobView(job: Job) {
     deliver: job.spec.deliver,
     status: job.status,
     phase: job.phase,
+    ...(job.status === 'needs_attention' && { blockerKind: blockerKind(job) }),
     ...(job.cancellation && { cancellation: job.cancellation }),
     round: job.round,
     ...(job.root && { checkout: job.root }),
