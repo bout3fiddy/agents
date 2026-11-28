@@ -5,6 +5,7 @@ import { exactCheckout, knownCheckouts, type KnownCheckout } from './handoff-kno
 import { gitWorktreeRoot } from './tiger-style.ts'
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
+import { buildMessage, disposition } from './handoff-disposition.ts'
 import { DeliveryLedger, liveSession } from './delivery.ts'
 import { structuredResult } from './file-tools.ts'
 import { capturePiHost, installPath } from './pi-host.ts'
@@ -84,18 +85,38 @@ function remember(agentDir: string, roots: KnownCheckout[]) {
   }
 }
 
-export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
+export type BuildTurn = { request?: { id: string; revision: number } }
+
+export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions, turn: BuildTurn = {}) {
   const agentDir = options?.agentDir ?? dirname(installPath())
+  const startReceiver = installedReceiver(options?.wrapper)
   let origin: KnownCheckout | undefined
   let receiver: Receiver | undefined
   let inbox: IncomingConversation | undefined
   let timer: NodeJS.Timeout | undefined
   const ledger = new DeliveryLedger()
+  pi.on('before_agent_start', (event) => {
+    turn.request =
+      event.messageType === 'custom' && event.message.customType === buildMessage
+        ? (event.message.details as { id: string; revision: number })
+        : undefined
+  })
+  pi.on('agent_settled', () => {
+    turn.request = undefined
+  })
   pi.on('tool_call', (event) => {
+    if (turn.request && !['codemode', 'project_dispose'].includes(event.toolName)) {
+      return { block: true, reason: 'Peer disposition cannot act on this checkout or another job.' }
+    }
+
     if (
-      ['project_list', 'project_send', 'project_status', 'project_incoming'].includes(
-        event.toolName,
-      ) &&
+      [
+        'project_list',
+        'project_send',
+        'project_status',
+        'project_incoming',
+        'project_dispose',
+      ].includes(event.toolName) &&
       !event.parentToolCallId
     ) {
       return { block: true, reason: 'Call project handoff tools in codemode.' }
@@ -135,12 +156,29 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
 
     return receiver
   }
-  registerInbox(pi, (ctx) => {
+  const currentInbox = (ctx: ExtensionContext) => {
     if (!inbox || inbox.root !== sourceRoot() || inbox.session !== liveSession(ctx)) {
       throw new Error('No incoming work at this interactive checkout')
     }
 
     return inbox
+  }
+  registerInbox(pi, currentInbox)
+  pi.registerTool({
+    name: 'project_dispose',
+    label: 'Decide pending peer build',
+    outputSchema,
+    description: 'During the selected conversation’s request turn, decide only that build.',
+    parameters: Type.Object({ decision: disposition }, { additionalProperties: false }),
+    async execute(_id, { decision }, _signal, _update, ctx) {
+      const request = turn.request
+
+      if (!request) {
+        throw new Error('Only the pending peer build turn may decide')
+      }
+
+      return structuredResult(currentInbox(ctx).dispose(request.id, request.revision, decision))
+    },
   })
   pi.on('input', (event, ctx) => {
     if (event.source === 'interactive' && inbox && inbox.session === liveSession(ctx)) {
@@ -189,7 +227,6 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
       const source = sourceRoot()
       remember(agentDir, knownCheckouts(agentDir))
       const { mail, root } = current(source)
-      const start = installedReceiver(mail.agentDir, options?.wrapper)
       const id = mail.send(
         root,
         ctx.sessionManager.getSessionId(),
@@ -197,7 +234,7 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
         args.key,
         args.intent,
         args.brief,
-        start,
+        startReceiver,
         args.priorId,
       )
       return structuredResult(mail.observe(root, id))
@@ -223,7 +260,7 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
       return
     }
 
-    const rows = host.mail.recent(host.name, session)
+    const rows = host.mail.recent(host.name, session, startReceiver)
 
     if (!rows.length) {
       return
@@ -268,7 +305,7 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
     inbox?.close()
     inbox = undefined
     receiver = undefined
-    return previous?.close().catch(() => {
+    return previous?.close(startReceiver).catch(() => {
       console.error(
         'Project receiver could not release its lease cleanly; it expires automatically.',
       )
@@ -356,8 +393,6 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
             return
           }
 
-          notify(ctx, session, receiver)
-
           try {
             inbox ??= new IncomingConversation(
               receiver.mail,
@@ -368,6 +403,11 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
               options?.launch,
             )
             inbox.render()
+
+            if (inbox.offer(pi)) {
+              return
+            }
+
             displayError = ''
           } catch (error) {
 
@@ -377,6 +417,8 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
               ctx.ui.notify(`Incoming display unavailable: ${displayError}`, 'warning')
             }
           }
+
+          notify(ctx, session, receiver)
         }
       } catch (error) {
         ctx.ui.notify(`Project handoff receiver stopped: ${String(error)}`, 'error')

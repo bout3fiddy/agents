@@ -788,7 +788,11 @@ function registerCommand(pi: ExtensionAPI) {
 
 export type JobOptions = { launch?: Launcher; tickMs?: number; retryMs?: number }
 
-export function registerJobs(pi: ExtensionAPI, options: JobOptions = {}) {
+export function registerJobs(
+  pi: ExtensionAPI,
+  options: JobOptions = {},
+  decidingBuild = () => false,
+) {
   const feed = new JobFeed(pi, options.retryMs ?? 10000)
   let bootstrapRoot: string | undefined
   pi.on('session_start', (_event, ctx) => {
@@ -797,6 +801,10 @@ export function registerJobs(pi: ExtensionAPI, options: JobOptions = {}) {
   })
   pi.on('session_shutdown', () => feed.close())
   pi.on('before_agent_start', async (_event, ctx) => {
+    if (decidingBuild()) {
+      return undefined
+    }
+
     bootstrapRoot = await freshBootstrapRoot(ctx.cwd)
     feed.current = ctx
     return openJobs(ctx)
@@ -813,10 +821,13 @@ export function registerJobs(pi: ExtensionAPI, options: JobOptions = {}) {
     )
     return kept.length === messages.length ? undefined : { messages: kept }
   })
-  pi.on('turn_end', (event, ctx) => feed.boundary(event, ctx))
-  pi.on(
-    'agent_before_settle',
-    (event, ctx) => feed.boundary(event, ctx) ?? emptyAnswer(event) ?? stopCheck(event, ctx),
+
+  // Local outcomes still get their normal idle wake; a peer turn cannot act on them.
+  pi.on('turn_end', (event, ctx) => (decidingBuild() ? undefined : feed.boundary(event, ctx)))
+  pi.on('agent_before_settle', (event, ctx) =>
+    decidingBuild()
+      ? undefined
+      : (feed.boundary(event, ctx) ?? emptyAnswer(event) ?? stopCheck(event, ctx)),
   )
   pi.on('agent_settled', (_event, ctx) => feed.idle(ctx))
   pi.on('tool_call', (event, ctx) => hostWriteBlock(event, ctx, bootstrapRoot))
