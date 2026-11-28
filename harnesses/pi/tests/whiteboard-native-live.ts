@@ -240,15 +240,44 @@ function text(message: Context['messages'][number] | undefined) {
     : (content ?? []).flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('')
 }
 
+const exposedNote = 'This request reached the previous owner.'
+const racedNote = 'This request reached the previous owner during confirmation.'
+const queuedNote = 'The previous owner did not poll this request.'
+const queuedAnswer = 'Received the waiting request.'
 const nextNote = 'Still paired after takeover — hello from the iPad.'
 const nextAnswer = 'Received after takeover.'
-type SendReceipt = { id: string; request: string }
+type SendReceipt = { id: string; request: string; note: string }
 
 // The daemon enforces the UUIDv7 timestamp window. Keep the random tail and RFC variant bits.
 function requestId() {
   const time = Date.now().toString(16).padStart(12, '0')
   const random = randomUUID()
   return `${time.slice(0, 8)}-${time.slice(8)}-7${random.slice(15)}`
+}
+
+// Match the durable event first. Keep request text and the private chat payload out of errors.
+function chatItem(items: unknown[], sent: SendReceipt) {
+  const matches = items.filter((item) => object(item) && item.id === sent.id)
+  assert.equal(matches.length, 1, 'Exactly one chat item has the durable event ID')
+  const item: unknown = matches[0]
+  assert.ok(object(item))
+  assert.ok(item.request_id === sent.request, 'The item retains the client request ID')
+  assert.ok(item.text === sent.note, 'The item retains the original note')
+  return item
+}
+
+function checkInterruption(items: unknown[], exposed: SendReceipt[], unpolled: SendReceipt) {
+  for (const sent of exposed) {
+    const item = chatItem(items, sent)
+    assert.ok(item.state === 'failed', 'An exposed request is terminal')
+    assert.ok(item.status === 'Interrupted by handoff', 'Chat names the interruption')
+    assert.ok(item.reply === null, 'An interruption has no reply')
+    assert.ok(item.answer_seq === null, 'An interruption has no answer sequence')
+    assert.ok(item.answered_at_ms === null, 'An interruption has no answer timestamp')
+  }
+
+  const waiting = chatItem(items, unpolled)
+  assert.ok(waiting.state === 'queued', 'The unpolled request stays queued before the first ACK')
 }
 
 // Only this isolated loopback daemon receives the paired client's credential. Do not follow
@@ -276,25 +305,27 @@ async function pairClient(session: string) {
   assert.ok(stage.session === session && typeof stage.token === 'string' && stage.token.length > 0)
   const headers = { Authorization: `Bearer ${stage.token}`, 'Content-Type': 'application/json' }
   return {
-    async send(): Promise<SendReceipt> {
+    async send(note = nextNote): Promise<SendReceipt> {
       const request = requestId()
       const body = {
         kind: 'sketch_notify',
         request_id: request,
         include_sketch: false,
-        text: nextNote,
+        text: note,
       }
       const row = await read('event/v2', { method: 'POST', headers, body: JSON.stringify(body) })
       assert.ok(
         row.request_id === request && row.kind === body.kind && row.include_sketch === false,
       )
-      assert.ok(row.text === nextNote && typeof row.id === 'string' && row.id.length > 0)
-      return { id: row.id, request }
+      assert.ok(row.text === note && typeof row.id === 'string' && row.id.length > 0)
+      return { id: row.id, request, note }
     },
-    async checkAnswer() {
+    async chatItems(answers: number): Promise<unknown[]> {
       const chat = await read('chat', { headers })
-      assert.ok(chat.protocol === 4 && chat.session === session && chat.answers_count === 1)
-      assert.ok(Array.isArray(chat.items) && JSON.stringify(chat.items).includes(nextAnswer))
+      assert.ok(chat.protocol === 4 && chat.session === session)
+      assert.ok(chat.answers_count === answers, 'Only explicit answers count')
+      assert.ok(Array.isArray(chat.items))
+      return chat.items
     },
   }
 }
@@ -314,9 +345,11 @@ function answerWake(message: string, sent: SendReceipt) {
   assert.equal(event.request_id, sent.request)
   assert.equal(event.id, sent.id)
   assert.equal(event.kind, 'sketch_notify')
-  assert.equal(event.text, nextNote)
+  assert.ok(event.text === sent.note, 'The listener delivered the expected note')
+  assert.equal(event.state, 'queued')
   assert.equal(event.include_sketch, false)
-  return { action: 'ack', event: sent.id, state: 'updated', message: nextAnswer }
+  const messageText = sent.note === queuedNote ? queuedAnswer : nextAnswer
+  return { action: 'ack', event: sent.id, state: 'updated', message: messageText }
 }
 
 // The real tool path in a Pi session with a scripted host. The plan for a step may depend on
@@ -324,7 +357,12 @@ function answerWake(message: string, sent: SendReceipt) {
 async function sessionJourney(
   start: string,
   plan: (results: string[]) => Record<string, string> | undefined,
-  target?: BoardLink & { send: () => Promise<SendReceipt> },
+  target?: BoardLink & {
+    unpolled: () => SendReceipt
+    confirm: (message: string, attempt: number) => Promise<void>
+    checkInterruption: () => Promise<void>
+    send: () => Promise<SendReceipt>
+  },
 ) {
   invariant(start.startsWith('/start_whiteboard'), 'A journey starts a whiteboard')
   const clock = new ManualClock()
@@ -350,7 +388,7 @@ async function sessionJourney(
     },
   )
   const errors: string[] = []
-  const confirmations: string[] = []
+  let confirmations = 0
   const ui = {
     select: async (title: string, options: string[]) => {
       if (title === 'Whiteboard') {
@@ -360,7 +398,9 @@ async function sessionJourney(
       return options.find((option) => option.startsWith(target!.session + '  '))
     },
     confirm: async (_title: string, message: string) => {
-      confirmations.push(message)
+      assert.ok(target, 'Only the picker requests confirmation')
+      await target.confirm(message, confirmations)
+      confirmations++
       return true
     },
     notify: (message: string, type?: string) => type === 'error' && errors.push(message),
@@ -370,20 +410,27 @@ async function sessionJourney(
     await session.bindExtensions({ mode: 'tui', uiContext: ui })
     await session.prompt('Before the board')
     await session.prompt(start)
-    assert.deepEqual(errors, [], `${start} linked`)
-    await session.prompt('Use the board')
-    await session.waitForIdle()
+    assert.ok(!errors.length, `${start} linked`)
 
     if (target) {
-      assert.deepEqual(confirmations, [
-        `Displace owner ${target.owner} from board ${target.session}.`,
-      ])
-      sent = await target.send()
+      assert.equal(confirmations, 2, 'Stale recovery required fresh consent')
+      await target.checkInterruption()
+      sent = target.unpolled()
       await clock.tick()
       await session.waitForIdle()
     }
 
-    return { results, errors, owner: session.sessionManager.getSessionId() }
+    await session.prompt('Use the board')
+    await session.waitForIdle()
+
+    if (target) {
+      sent = await target.send()
+      clock.time += 5000
+      await clock.tick()
+      await session.waitForIdle()
+    }
+
+    return { results, errors, owner: session.sessionManager.getSessionId(), sent }
   } finally {
     await session.dispose()
     await runtime.settleCredentialWrites()
@@ -462,20 +509,69 @@ async function raceFor(board: BoardLink) {
 async function resumeNative(native: Awaited<ReturnType<typeof nativeJourney>>) {
   const client = await pairClient(native.board.session)
   const winner = await raceFor(native.board)
-  const { owner, results } = await sessionJourney(
+  const exposed = await client.send(exposedNote)
+  const oldLink = { ...native.board, owner: winner.owner }
+  const poll = parsePoll(await winner.endpoint.run('poll', [], signal), oldLink)
+  assert.deepEqual(
+    poll.events.map((row) => row.id),
+    [exposed.id],
+  )
+  const raced = await client.send(racedNote)
+  let queued: SendReceipt | undefined
+
+  function unpolled() {
+    assert.ok(queued, 'A Send arrived after the old owner last polled')
+    return queued
+  }
+
+  async function confirm(message: string, attempt: number) {
+    assert.ok(message.includes(`Displace owner ${winner.owner} from board ${oldLink.session}.`))
+    assert.ok(message.includes('remain in chat as interrupted, not answered or replayed'))
+    assert.ok(message.includes('Unpolled requests stay queued'))
+    assert.ok(!/[a-f0-9]{64}/.test(message), 'No recovery authority in the UI')
+    const receivedCount = attempt === 0 ? 0 : 1
+    assert.ok(
+      message.includes(`1 unpolled, 1 exposed queued, ${receivedCount} received, 0 working.`),
+      'Fresh delivery counts match this board',
+    )
+
+    if (attempt === 0) {
+
+      // Change the set of exposed requests without changing the assignment, then leave one
+      // newer Send unpolled. The first interrupt must not consume the stale confirmation.
+      await winner.endpoint.run('ack', ['--event', exposed.id, '--state', 'received'], signal)
+      const now = parsePoll(await winner.endpoint.run('poll', [], signal), oldLink)
+      assert.ok(now.events.some((event) => event.id === raced.id && event.state === 'queued'))
+      queued = await client.send(queuedNote)
+    }
+  }
+
+  const { owner, results, sent } = await sessionJourney(
     '/start_whiteboard',
-    (done) => (done.length ? undefined : { action: 'scene' }),
-    { ...native.board, owner: winner.owner, send: client.send },
+    (done) => (done.length === 1 ? { action: 'scene' } : undefined),
+    {
+      ...oldLink,
+      unpolled,
+      confirm,
+      checkInterruption: async () => {
+        checkInterruption(await client.chatItems(0), [exposed, raced], unpolled())
+      },
+      send: client.send,
+    },
   )
   assert.deepEqual(
     results.map((r) => r.isError),
-    [false, false],
-    'Read scene and ACK next Send',
+    [false, false, false],
+    'ACK preserved request, read scene and ACK next Send',
   )
-  await client.checkAnswer()
-  const ack = JSON.parse(results[1]!.text)
+  assert.ok(sent, 'The paired client made a fresh Send after takeover')
+  const items = await client.chatItems(2)
+  assert.ok(chatItem(items, unpolled()).reply === queuedAnswer, 'Chat answered the waiting Send')
+  assert.ok(chatItem(items, sent).reply === nextAnswer, 'Chat answered the fresh Send')
+  assert.equal(JSON.parse(results[0]!.text).event, unpolled().id)
+  const ack = JSON.parse(results[2]!.text)
   assert.deepEqual([ack.session, ack.owner, ack.state], [native.board.session, owner, 'updated'])
-  const scene = JSON.parse(results[0]!.text)
+  const scene = JSON.parse(results[1]!.text)
   assert.equal(scene.session, native.board.session)
   const artifact: unknown = JSON.parse(await readFile(scene.scene_path, 'utf8'))
   assert.ok(object(artifact))
@@ -512,7 +608,8 @@ try {
   console.log(
     `Disposable daemon: native board ${native.board.session} wrote, replayed, edited in place ` +
       `and refused a stale edit of ${native.minted}. The picker resumed the raced native board ` +
-      'and answered the previously paired client; displaced bindings lost control.',
+      'after stale recovery consent, interrupted the exposed request, preserved the unpolled ' +
+      'request and answered the next Send via the same pairing; displaced bindings lost control.',
   )
 } finally {
 

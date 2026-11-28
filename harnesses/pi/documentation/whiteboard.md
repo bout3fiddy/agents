@@ -11,11 +11,19 @@ restored or converted. Use a new session instead. `/stop_whiteboard` detaches on
 **Choose existing** lists shared boards without starting the board daemon. Select by ID even when
 names match. Confirm any board this session will leave and any owner it will displace. Cancelling
 before attach changes nothing. The drawing, history, queued requests and iPad pairing stay on the
-selected board. Finish any in-flight delivery with its owning host before switching.
+selected board.
 
-If the assignment changes, or the reply or private binding is lost, pih inspects the same ID again
-and asks about the current consequences. It tries at most twice. If still unresolved, choose the
-same ID again rather than starting a new board. Credentials never enter the session record.
+If a delivery is in flight, let its owning session finish when possible. On a recovery-capable CLI,
+**Interrupt deliveries and attach** shows counts for the selected board and any board being left.
+Exposed requests (polled but still queued, received, or working) remain in chat as interrupted. They
+are not answered or replayed. Unpolled requests stay queued on their own board. Confirm only if you
+want those consequences; an unfinished delivery does not mean its owner has stopped. On an older
+CLI, ordinary moves still work but an in-flight delivery must finish before switching.
+
+If the assignment or deliveries change, or the reply or private binding is lost, pih inspects the
+same ID again and asks about the current consequences. It tries at most twice. If still unresolved,
+choose the same ID again rather than starting a new board. Credentials never enter the session
+record.
 
 pih links and polls with `--protocol 4`. A mismatch names the versions of the pih launcher,
 tldraw-sync CLI and running daemon. A daemon keeps the protocol it started with. `tldraw-sync stop`
@@ -58,9 +66,10 @@ transcript, tool and CLI output are never streamed.
 The host gate `native-board-disposable-cli` runs `tests/whiteboard-native-live.ts` against an
 expendable attach-capable CLI with a private HOME, TMPDIR and BOARD_DATA_DIR. It checks native
 reopen, in-place edits, replay and conflicts, and races two contenders for the same board. A real Pi
-session then picks the exact board. The same paired client sends a note and reads the new session’s
-answer. The check verifies the drawing hash and loss of both displaced owners’ authority, then stops
-only its own daemon.
+session then picks the exact board. The check changes a delivery after the first confirmation and
+requires fresh consent. The same paired client sees the exposed request interrupted, the previously
+unpolled request answered, and an answer to its next Send. The check verifies the drawing hash and
+loss of both displaced owners’ authority, then stops only its own daemon.
 
 For a manual iPad check, open the same disposable board twice, scan the QR and send a drawing
 request. Confirm the edit changes the intended shape and one undo reverses it. Send a private note;

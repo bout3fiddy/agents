@@ -1,5 +1,6 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent'
 import {
+  AttachDeliveryInFlight,
   AttachNeedsInspection,
   boardId,
   object,
@@ -50,6 +51,59 @@ function boardOptions(reply: BoardReply) {
   return options
 }
 
+function count(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+// Undefined means the older native CLI. A partial or malformed summary grants no authority.
+function deliveries(data: BoardReply, target: string, leave: string | null) {
+  if (!('deliveries' in data) && !('recovery' in data)) {
+    return undefined
+  }
+
+  const { deliveries: rows, recovery } = data
+  const sessions = leave === null ? [target] : [target, leave]
+
+  if (
+    !Array.isArray(rows) ||
+    rows.length !== sessions.length ||
+    leave === target ||
+    (recovery !== null && (typeof recovery !== 'string' || !/^[a-f0-9]{64}$/.test(recovery)))
+  ) {
+    return invalid()
+  }
+
+  const summary: string[] = []
+  let exposed = false
+
+  for (const [index, session] of sessions.entries()) {
+    const row: unknown = rows[index]
+
+    if (
+      !object(row) ||
+      row.session !== session ||
+      !count(row.unpolled) ||
+      !count(row.queued) ||
+      !count(row.received) ||
+      !count(row.working)
+    ) {
+      return invalid()
+    }
+
+    exposed ||= row.queued > 0 || row.received > 0 || row.working > 0
+    summary.push(
+      `Board ${session}: ${row.unpolled} unpolled, ${row.queued} exposed queued, ` +
+        `${row.received} received, ${row.working} working.`,
+    )
+  }
+
+  if (recovery !== null && !exposed) {
+    return invalid()
+  }
+
+  return { recovery, summary }
+}
+
 function inspection(data: BoardReply, target: string) {
   if (
     data.code !== 'inspected' ||
@@ -76,7 +130,17 @@ function inspection(data: BoardReply, target: string) {
     consequences.push(`Displace owner ${data.displace} from board ${target}.`)
   }
 
-  return { args, consequences }
+  const delivery = deliveries(data, target, data.leave)
+
+  if (delivery?.recovery) {
+    consequences.push(
+      ...delivery.summary,
+      'Exposed requests will remain in chat as interrupted, not answered or replayed.',
+      'Unpolled requests stay queued. Cancel to let the owning session finish instead.',
+    )
+  }
+
+  return { args, consequences, delivery }
 }
 
 export async function pickExisting(
@@ -119,17 +183,33 @@ export async function pickExisting(
   // A stale or missing receipt permits one new inspection, never a replay of old authority.
   for (let attempt = 0; attempt < 2; attempt++) {
     current()
-    const { args, consequences } = inspection(await endpoint.run('inspect', [], signal), target)
+    const { args, consequences, delivery } = inspection(
+      await endpoint.run('inspect', [], signal),
+      target,
+    )
     current()
+
+    const title = delivery?.recovery
+      ? `Interrupt deliveries and attach board ${target}?`
+      : `Attach board ${target}?`
+
+    if (attempt > 0 && !consequences.length) {
+      consequences.push(`Attach to the freshly inspected board ${target}.`)
+    }
 
     if (
       consequences.length &&
-      !(await ctx.ui.confirm(`Attach board ${target}?`, consequences.join('\n'), { signal }))
+      !(await ctx.ui.confirm(title, consequences.join('\n'), { signal }))
     ) {
       return
     }
 
     current()
+
+    if (delivery?.recovery) {
+      args.push('--interrupt', delivery.recovery)
+    }
+
     const resume = pauseListener()
 
     try {
@@ -137,7 +217,11 @@ export async function pickExisting(
       current()
       return { endpoint, link: { owner, session: target, mode: 'native' as const } }
     } catch (error) {
-      if (!(error instanceof AttachNeedsInspection) || attempt > 0) {
+      if (
+        !(error instanceof AttachNeedsInspection) ||
+        attempt > 0 ||
+        (error instanceof AttachDeliveryInFlight && !delivery)
+      ) {
         throw error
       }
 

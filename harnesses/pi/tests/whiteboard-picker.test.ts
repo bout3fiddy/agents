@@ -17,6 +17,17 @@ const success = (code: string, data = {}) => ({ status: 'success', code, ...data
 const failure = (code: string) => ({ status: 'failure', code, message: 'private-marker' })
 const inspect = (rev = revision, leave: string | null = other, displace: string | null = 'old') =>
   success('inspected', { session: target, revision: rev, leave, displace })
+const token = 'c'.repeat(64)
+const deliveries = [
+  { session: target, unpolled: 1, queued: 2, received: 3, working: 4 },
+  { session: other, unpolled: 5, queued: 0, received: 0, working: 1 },
+]
+const recoverable = {
+  ...inspect(),
+  deliveries,
+  recovery: token,
+  message: `private-marker ${token}`,
+}
 const sessions = ['default', other, target].map((id) => ({
   id,
   name: 'Notes',
@@ -113,7 +124,7 @@ async function harness(t: TestContext) {
 
   async function calls(): Promise<string[][]> {
     const rows = (await readFile(join(root, 'calls'), 'utf8')).trim()
-    assert.equal(await readFile(join(root, 'plan.json'), 'utf8'), '[]')
+    assert.ok((await readFile(join(root, 'plan.json'), 'utf8')) === '[]', 'CLI plan not exhausted')
     return rows ? rows.split('\n').map((row) => JSON.parse(row)) : []
   }
 
@@ -182,6 +193,12 @@ test('cancel or unfinished delivery keeps the old binding, link and listener', a
     assert.equal(h.links().length, 1)
   }
 
+  await h.plan(list, recoverable)
+  await h.pick(false)
+  assert.equal((await h.calls()).length, 2, 'Declining interruption never calls attach')
+  assert.equal(h.links().length, 1)
+
+  // An older CLI has neither recovery field. There is no safe interrupt to offer on refusal.
   await h.plan(list, inspect(), failure('event_in_flight'))
   await h.pick(true)
   assert.equal((await h.calls()).length, 3, 'An unfinished delivery is not retried')
@@ -266,6 +283,87 @@ test('a stale attach requires consent to displace the winner', async (t) => {
   assert.equal(h.clock.delay, undefined)
 })
 
+test('a newly exposed request needs fresh inspection and interrupt consent', async (t) => {
+  const h = await harness(t)
+  const clean = {
+    ...inspect(),
+    deliveries: deliveries.map((row) => ({ ...row, queued: 0, received: 0, working: 0 })),
+    recovery: null,
+  }
+  await h.plan(list, clean, failure('event_in_flight'), recoverable, attached)
+  await h.pick(true, true)
+  const calls = await h.calls()
+  assert.ok(!calls[2]!.includes('--interrupt'))
+  const args = calls[4]!
+  assert.deepEqual(args.slice(5, args.indexOf('--out')), [
+    '--revision',
+    revision,
+    '--leave',
+    other,
+    '--displace',
+    'old',
+    '--interrupt',
+    token,
+  ])
+  const prompt = h.prompts.at(-1)!
+  assert.match(prompt, /Interrupt deliveries/)
+  assert.ok(prompt.includes(`Leave board ${other}.`))
+  assert.ok(prompt.includes(`Displace owner old from board ${target}.`))
+  assert.ok(prompt.includes(`${target}: 1 unpolled, 2 exposed queued, 3 received, 4 working.`))
+  assert.ok(prompt.includes(`${other}: 5 unpolled, 0 exposed queued, 0 received, 1 working.`))
+  assert.match(prompt, /remain in chat as interrupted, not answered or replayed/)
+  assert.match(prompt, /Unpolled requests stay queued/)
+  const visible = JSON.stringify([
+    h.model,
+    h.notices,
+    h.prompts,
+    h.session.sessionManager.getEntries(),
+  ])
+  assert.ok(!visible.includes(token) && !visible.includes('private-marker'))
+  assert.equal(h.links().length, 1)
+})
+
+test('stale recovery cannot spend old consent on a different set of requests', async (t) => {
+  const h = await harness(t)
+  await h.plan(list, recoverable, failure('no_response'), inspect(newer, null, null))
+  await h.pick(true, false)
+  assert.equal((await h.calls()).length, 4, 'An ambiguous interrupt is not silently retried')
+  assert.equal(h.links().length, 0)
+
+  const fresh = { ...recoverable, revision: newer, displace: 'winner', recovery: 'd'.repeat(64) }
+
+  for (const consent of [false, true]) {
+    await h.plan(
+      list,
+      recoverable,
+      failure('assignment_changed'),
+      fresh,
+      ...(consent ? [attached] : []),
+    )
+    await h.pick(true, consent)
+    const calls = await h.calls()
+    assert.equal(calls.length, consent ? 5 : 4)
+    assert.equal(calls[3]![0], 'whiteboard-inspect')
+    assert.ok(h.prompts.at(-1)!.includes('Displace owner winner'))
+
+    if (consent) {
+      const args = calls[4]!
+      assert.deepEqual(args.slice(5, args.indexOf('--out')), [
+        '--revision',
+        newer,
+        '--leave',
+        other,
+        '--displace',
+        'winner',
+        '--interrupt',
+        fresh.recovery,
+      ])
+    } else {
+      assert.equal(h.links().length, 0)
+    }
+  }
+})
+
 test('invalid responses cannot authorize attach; retries are bounded', async (t) => {
   const h = await harness(t)
 
@@ -274,9 +372,23 @@ test('invalid responses cannot authorize attach; retries are bounded', async (t)
     [list, { ...inspect(), leave: 'default' }],
     [list, { ...inspect(), displace: 'private-marker\nunsafe' }],
     [list, { ...inspect(), revision: 'old' }],
+    [list, { ...inspect(), recovery: null }],
+    [list, { ...inspect(), deliveries }],
+    [list, { ...recoverable, recovery: token.toUpperCase() }],
+    [list, { ...recoverable, deliveries: deliveries.slice().reverse() }],
+    [list, { ...recoverable, deliveries: deliveries.slice(0, 1) }],
+    ...[-1, 0.5, '2', 2 ** 53].map((queued) => [
+      list,
+      {
+        ...recoverable,
+        deliveries: [{ ...deliveries[0], queued }, deliveries[1]],
+      },
+    ]),
   ]) {
+    const before = h.notices.length
     await h.plan(...rows)
     await h.pick()
+    assert.equal(h.notices.length, before + 1)
     assert.deepEqual(
       (await h.calls()).map((args) => args[0]),
       ['session-list', 'whiteboard-inspect'],
@@ -295,7 +407,7 @@ test('invalid responses cannot authorize attach; retries are bounded', async (t)
   const absent = failure('no_response')
   const again = inspect(newer, null, null)
   await h.plan(list, inspect(), absent, again, absent)
-  await h.pick(true)
+  await h.pick(true, true)
   assert.equal((await h.calls()).length, 5)
   assert.match(h.notices.at(-1)!, /assignment may have changed/)
   assert.equal(h.links().length, 0)
@@ -314,7 +426,7 @@ for (const [fault, first] of Object.entries(faults)) {
   test(`picker recovers ${fault} and routes the next Send after reload`, async (t) => {
     const h = await harness(t)
     await h.plan(list, inspect(), first, inspect(newer, null, null), attached)
-    await h.pick(true)
+    await h.pick(true, true)
     const calls = await h.calls()
     const inspectArgs = ['whiteboard-inspect', '--owner', h.owner, '--target', target, '--json']
     assert.deepEqual(calls[0], ['session-list', '--json'])

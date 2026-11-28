@@ -205,7 +205,6 @@ const hints: Record<string, string> = {
   invalid_records: 'The edit records do not match the scene. Fix the file against the scene.',
   invalid_request: 'The edit file does not match the native edit schema.',
   not_running: 'No whiteboard daemon is running.',
-  event_in_flight: 'Finish the outstanding delivery in its owning session. Neither board moved.',
   board_unavailable: 'The selected board is unavailable.',
   unknown_session: 'The selected board no longer exists.',
   personal_board: 'The personal board cannot be attached.',
@@ -229,6 +228,12 @@ function commandFailure(command: BoardCommand, failure: unknown, exit?: unknown)
   const named = typeof code === 'string' && Object.hasOwn(hints, code) ? hints[code] : undefined
 
   if (command === 'attach') {
+    if (code === 'event_in_flight') {
+      return new AttachDeliveryInFlight(
+        'Finish the outstanding delivery in its owning session. Neither board moved.',
+      )
+    }
+
     if (code === 'assignment_changed') {
       return new AttachNeedsInspection('The whiteboard assignment changed.')
     }
@@ -272,6 +277,7 @@ function commandFailure(command: BoardCommand, failure: unknown, exit?: unknown)
 }
 
 export class AttachNeedsInspection extends Error {}
+export class AttachDeliveryInFlight extends AttachNeedsInspection {}
 
 function uncertainAttach() {
   return new AttachNeedsInspection(
@@ -424,7 +430,11 @@ export async function openBoardEndpoint(
         const argv = ['--owner', owner, '--target', target]
 
         if (command === 'inspect') {
-          return invoke(command, argv, signal)
+          const reply = await invoke(command, argv, signal)
+
+          // The CLI's human-readable instructions can repeat the private recovery value.
+          delete reply.message
+          return reply
         }
 
         return installAttached(
