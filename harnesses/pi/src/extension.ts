@@ -68,7 +68,7 @@ function register(pi: ExtensionAPI, options: HarnessOptions): void {
   registerDocumentTools(pi)
   const runtime = runtimeVersion(pi)
   registerTiming(pi, runtime.current)
-  registerJobs(pi, options.jobs, decidingBuild)
+  registerJobs(pi, { agentDir: options.handoffs?.agentDir, ...options.jobs }, decidingBuild)
   registerShellActivity(pi)
   registerActivityCaption(pi)
   const canLeaveSession = registerSteering(pi)

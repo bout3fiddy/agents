@@ -26,7 +26,10 @@ Pi workers script only their read-only inspections: `project_read`, `project_sea
 
 - A looping script cannot create a job twice: the store keeps one job per `key`. The number of jobs
   is the orchestrator's decision; the store sets no limit.
-- Only the owning host session can cancel or retry a job. A pending stop cannot be retried.
+- Only the origin session can act autonomously. A different chat in the exact checkout can use the
+  same job tools on a one-use local interactive request for that target and action. A peer brief,
+  status question or model-generated tool call alone is not a request. A pending stop cannot be
+  retried.
 - A nested call to a tool outside the allowed set is blocked at execution, whatever the script
   names.
 - Host file writes are subject to the same routing hook inside a script as outside it.

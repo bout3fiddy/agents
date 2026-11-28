@@ -5,7 +5,7 @@ import { DeliveryLedger, liveSession } from './delivery.ts'
 import { buildMessage, type Disposition } from './handoff-disposition.ts'
 import { topicKeys, type Incoming } from './handoff-routing.ts'
 import type { HandoffStore } from './handoff-store.ts'
-import { jobLabel, readJobRecords } from './job-store.ts'
+import { blockerKind, jobLabel, readJobRecords } from './job-store.ts'
 import { launchJob, type Launcher } from './job-runner.ts'
 import { jobStore } from './job-tools.ts'
 import type { SidebarEntry, SidebarModel, Tone } from './sidebar-model.ts'
@@ -174,11 +174,17 @@ export class IncomingConversation {
     const owned = row.job ? this.records?.find(row.job, row.id) : undefined
     const observing = row.state === 'observing'
     const job = owned ?? (observing ? this.records?.observed(row.job) : undefined)
+    const replacement =
+      owned?.result.replacement && this.records?.observed(owned.result.replacement)
     const title = line(job?.spec.title ?? row.title, 90)
     const state = owned?.status ?? (observing && job ? `observing · ${job.status}` : row.state)
     const question =
-      job?.status === 'needs_attention' && !job.cancellation && row.state === 'waiting'
-        ? job.result.question
+      owned?.status === 'needs_attention' &&
+      job &&
+      !job.cancellation &&
+      ['waiting', 'failed'].includes(row.state) &&
+      blockerKind(job) === 'needs local guidance'
+        ? (job.result.question ?? job.summary)
         : undefined
     return {
       request: row.id,
@@ -187,6 +193,9 @@ export class IncomingConversation {
       state,
       job: job && jobLabel(job),
       reason: row.reason,
+      replacement: replacement
+        ? `${jobLabel(replacement)} ${line(replacement.spec.title, 90)} · ${replacement.status}`
+        : undefined,
       execution: `${
         row.state === 'pending'
           ? 'Awaiting conversation decision'
@@ -236,6 +245,7 @@ export class IncomingConversation {
           `Stage: ${stageWords(view.progress)}${view.round ? ` · round ${view.round}` : ''}`,
         view.result,
         view.blocker && `Blocked: ${view.blocker}`,
+        view.replacement && `Following independent replacement: ${view.replacement}`,
         view.delivery,
       ].filter((text): text is string => typeof text === 'string' && text.length > 0),
       checks: (view.checks ?? []).map((text) => {
@@ -268,6 +278,7 @@ export class IncomingConversation {
       view.question && `Decision needed: ${view.question}`,
       view.result,
       view.blocker,
+      view.replacement && `Following independent replacement: ${view.replacement}`,
       view.delivery,
       view.retainedCommit && `Retained work (not delivered): ${view.retainedCommit}`,
       view.commit && `Local result: ${view.commit}`,
@@ -283,6 +294,11 @@ export class IncomingConversation {
 
     if (now < this.beat || now - this.beat >= 5000) {
       this.mail.enter(this.root, this.session, this.host, this.topics)
+
+      for (const row of this.mail.followedStops(this.root, this.session)) {
+        jobStore(this.root).offerStop(this.root, row.id, row.job, this.session)
+      }
+
       this.beat = now
     }
 
@@ -317,17 +333,27 @@ export class IncomingConversation {
     return { ...(inbox ? { requests } : { followed: requests }), projectInbox: total }
   }
 
-  private async answer(row: Incoming, round: number, answer: string) {
+  private async answer(row: Incoming, round: number, answer: string, fence: string) {
     const store = jobStore(this.root)
-    const job = store.answerDecision(this.root, row.id, round, answer, () =>
-      this.mail.checkAnswer(this.root, this.session, this.host, row.id, row.revision),
+    const job = store.answerDecision(
+      this.root,
+      row.id,
+      round,
+      answer,
+      () => this.mail.checkAnswer(this.root, this.session, this.host, row.id, row.revision),
+      { session: this.session, fence },
     )
 
     try {
-      this.mail.resumeJob(row.id)
-      await this.launch(store, job.id)
+      this.mail.projectControl(this.root, store, job.id)
+    } catch {
+      this.ctx.ui.notify('Reply recorded; recovery receipt pending at destination.', 'warning')
+    }
+
+    try {
+      await this.launch(store, job.id, job.result.attempt)
     } catch (error) {
-      store.failUnclaimed(job.id)
+      store.failUnclaimed(job.id, job.result.attempt)
       throw error
     }
   }
@@ -365,6 +391,8 @@ export class IncomingConversation {
 
     const view = this.project(row)
     const { round } = view
+    const store = view.question ? jobStore(this.root) : undefined
+    const fence = store && store.fence(store.get(row.job))
     const move = row.revision ? 'Move here' : 'Follow here'
     const reveal = 'Show in sidebar'
     const actions = row.here ? [reveal] : [move]
@@ -394,8 +422,8 @@ export class IncomingConversation {
     } else if (row.here && choice === 'Answer question' && view.question && round !== undefined) {
       const answer = await ctx.ui.input(view.question)
 
-      if (answer && liveSession(ctx) === this.session) {
-        await this.answer(row, round, answer)
+      if (answer && fence && liveSession(ctx) === this.session) {
+        await this.answer(row, round, answer, fence)
       }
     }
 

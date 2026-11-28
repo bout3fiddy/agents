@@ -390,6 +390,28 @@ test('a missing test gate stops before dispatch without claiming a receipt', asy
   assert.equal(blocked.result.checks, undefined)
 })
 
+test('a recovery keeps the database gate required by the retained worker round', async (t) => {
+  const { root, store } = await project(t)
+  const job = store.create({ root, session: 'request', spec: spec({ isolation: 'required' }) })
+  const stopped = await runJob(store, job.id, (req) =>
+    evidence(req, {
+      verdict: 'blocked',
+      summary: 'Choose the retained value.',
+      databaseImpact: true,
+    }),
+  )
+  assert.equal(stopped?.status, 'needs_attention')
+  store.requeue(job.id, 'Use the decided value.')
+  let dispatched = false
+  const next = await runJob(store, job.id, (req) => {
+    dispatched = true
+    return evidence(req, { verdict: 'blocked', summary: 'No gate supplied.' })
+  })
+  assert.equal(dispatched, false)
+  assert.equal(next?.result.hostActions?.[0]?.capability, 'missing-required-check')
+  assert.match(next.summary!, /database/)
+})
+
 test('host-only peer gates retain refusals, not a missing-check or delivery', async (t) => {
   const { base, root, store } = await project(t)
   const adapter = join(root, '.pi/harness.json')

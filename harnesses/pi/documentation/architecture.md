@@ -93,10 +93,13 @@ linked outcome without running the request again. Neither discovery nor status l
 
 ## Authority
 
-- **Job control is session-owned.** The host can guide, cancel, retry or close its own jobs, never
-  another session's. A queued stop settles immediately; a running stop is a request, not proof the
-  runner stopped. A late stop cannot undo delivery. `/jobs cancel jN` remains repository-wide and
-  takes precedence over a model stop. Retrying a manual stop requires a new user request.
+- **Job control is checkout-local.** The origin may guide, cancel, retry or close its own jobs. A
+  different interactive chat needs a fresh human selection of the exact target and action. The store
+  compares the job, round, cancellation and event revision under its write lock. A retry queues
+  guidance and a new launch token together; only that attempt can claim the job. Outcomes reach the
+  origin and controlling chat; notification delivery conveys no authority. A queued stop settles
+  immediately. A running stop cannot undo a committed delivery. Retrying a manual stop requires a
+  new targeted user request.
 - **Product files change only through jobs.** A `tool_call` hook lets the host's own file tools
   write setup files, `.pi/harness.json`, small decisions in `design.md` and private scratch.
 - **Isolation is the host's decision.** See [worker-execution.md](worker-execution.md).

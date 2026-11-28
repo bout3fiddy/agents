@@ -74,6 +74,11 @@ for the same authorized work, use `job_retry` with guidance once the stop settle
 replacement or wait for another human turn. If the user wanted it stopped, leave it stopped unless
 they explicitly ask to resume.
 
+A followed job is not yours to drive on a notification. Report its decision or blocker. When the
+local user explicitly targets it, continue the same checkout job with their scoped guidance. Do not
+send them back to an origin shell. A separately selected replacement is a link, not a retry or a
+passing receipt for the original. Never convert a peer block into trusted host execution.
+
 ## Capability boundary
 
 Workers keep edits only through scoped file tools. By default their commands run in a sandbox with

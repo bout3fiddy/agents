@@ -234,11 +234,12 @@ async function openRun(
     execution: taskExecution(loaded.execution, { isolation: spec.isolation }),
   }
   const checkpoint = checkpointFor(job)
+  const needsDatabase = checkpoint.database || job.result.databaseRequired === true
 
   if (spec.mode === 'implement') {
     const kinds = [
       'test',
-      ...(checkpoint.database ? ['database'] : []),
+      ...(needsDatabase ? ['database'] : []),
       ...(checkpoint.performance ? ['benchmark'] : []),
     ]
     const missing = kinds.filter(
@@ -277,7 +278,7 @@ async function openRun(
     originals,
     containers,
     role: spec.mode === 'implement' || spec.implementerModel ? 'implementer' : 'task-worker',
-    needsDatabase: checkpoint.database,
+    needsDatabase,
   }
 }
 
@@ -460,9 +461,14 @@ async function work(run: Run): Promise<Candidate | Outcome> {
     author = evidence.liveWorkerId
     const after = await inventory(run.workspace)
     const changed = changes(run.before, after)
-    await saveProgress(run, changed)
     const { result } = evidence
-    run.needsDatabase ||= result.databaseImpact
+
+    if (!run.needsDatabase && result.databaseImpact) {
+      run.needsDatabase = true
+      store.update(job.id, { result: { ...store.get(job.id).result, databaseRequired: true } })
+    }
+
+    await saveProgress(run, changed)
 
     if (result.verdict === 'blocked') {
       return attention(`Blocked: ${result.summary}`, {
@@ -639,8 +645,9 @@ export async function runJob(
   store: JobStore,
   id: string,
   dispatch?: Dispatcher,
+  attempt?: string,
 ): Promise<Job | undefined> {
-  if (!store.claim(id, process.pid)) {
+  if (!store.claim(id, process.pid, attempt)) {
     return undefined
   }
 
@@ -685,7 +692,7 @@ export async function runJob(
 }
 
 /** Start a detached runner. It outlives the session that asked for the job. */
-export async function launchJob(store: JobStore, id: string): Promise<void> {
+export async function launchJob(store: JobStore, id: string, attempt = ''): Promise<void> {
   const directory = jobDirectory(store, id)
   await mkdir(directory, { recursive: true, mode: 0o700 })
   const log = await open(join(directory, 'runner.log'), 'a', 0o600)
@@ -701,6 +708,7 @@ export async function launchJob(store: JobStore, id: string): Promise<void> {
           '--job',
           id,
           store.root,
+          attempt,
         ],
         {
           cwd: harnessRoot,
@@ -723,11 +731,11 @@ export async function launchJob(store: JobStore, id: string): Promise<void> {
 export type Launcher = typeof launchJob
 
 if (process.argv[2] === '--job') {
-  const [id, root] = process.argv.slice(3)
+  const [id, root, attempt = ''] = process.argv.slice(3)
 
   if (!id || !root) {
     throw new Error('Usage: job-runner.ts --job JOB_ID REPOSITORY_ROOT')
   }
 
-  await runJob(new JobStore(root), id)
+  await runJob(new JobStore(root), id, undefined, attempt)
 }

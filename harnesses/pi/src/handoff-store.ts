@@ -18,7 +18,8 @@ import {
 } from './handoff-known.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { ConversationRoutes, routingSchema } from './handoff-routing.ts'
-import { resolveDisposition, type Disposition } from './handoff-disposition.ts'
+import { blockerKind, readJobRecords, type Job, type JobStore } from './job-store.ts'
+import { outcome, resolveDisposition, type Disposition } from './handoff-disposition.ts'
 import { invariant } from './invariant.ts'
 import { gitWorktreeRoot } from './tiger-style.ts'
 import { installPath } from './pi-host.ts'
@@ -724,13 +725,63 @@ export class HandoffStore {
     this.atomic(() => this.conversations.move(this.destination(root), session, host, id, revision))
   }
 
+  /** Called with the job write lock held. A concurrent move must precede or follow the action. */
+  controlSelected(
+    root: string,
+    session: string,
+    job: Job,
+    route: { destination: string; revision: number },
+    change: () => Job,
+  ) {
+    return this.atomic(() => {
+      const dest = this.destination(root)
+      const row = this.conversations.rows(dest, session, job.session)[0]
+
+      if (
+        dest !== route.destination ||
+        !row?.here ||
+        row.revision !== route.revision ||
+        row.intent !== 'build' ||
+        row.job !== job.id
+      ) {
+        throw new Error('The selected handoff changed. Inspect its current conversation.')
+      }
+
+      return change()
+    })
+  }
+
   checkAnswer(root: string, session: string, host: string, id: string, revision: number) {
     const dest = this.destination(root)
     this.conversations.requireViewer(dest, session, host)
     const row = this.conversations.rows(dest, session, id)[0]
 
-    if (!row?.here || row.revision !== revision || row.state !== 'waiting' || !row.job) {
+    if (
+      !row?.here ||
+      row.revision !== revision ||
+      !['waiting', 'failed'].includes(row.state) ||
+      !row.job
+    ) {
       throw new Error('This conversation is not following that active request')
+    }
+
+    if (row.state === 'failed') {
+      const records = readJobRecords(root)
+
+      try {
+        const job = records?.find(row.job, id)
+
+        if (
+          !job ||
+          job.status !== 'needs_attention' ||
+          job.spec.isolation !== 'required' ||
+          blockerKind(job) !== 'needs local guidance'
+        ) {
+          throw new Error('This conversation is not following a recoverable admitted job')
+        }
+      } finally {
+        records?.close()
+      }
     }
 
     return row.job
@@ -744,16 +795,117 @@ export class HandoffStore {
     this.db.prepare("UPDATE requests SET state='job' WHERE id=? AND state='waiting'").run(id)
   }
 
+  followedStops(root: string, session: string) {
+    return this.db
+      .prepare(
+        `SELECT r.id,r.job FROM requests r JOIN follows f ON r.id=f.request
+      WHERE r.dest=? AND f.session=? AND r.state IN ('waiting','failed') AND r.job<>''
+      AND r.key NOT LIKE 'recovery:%' LIMIT 1024`,
+      )
+      .all(this.destination(root), session) as Pick<Request, 'id' | 'job'>[]
+  }
+
+  controlledRequests(dest: string) {
+    return this.db
+      .prepare(
+        `SELECT id,job FROM requests WHERE dest=? AND job<>''
+      AND state IN ('failed','job','waiting') AND key NOT LIKE 'recovery:%' LIMIT 1024`,
+      )
+      .all(dest) as Pick<Request, 'id' | 'job'>[]
+  }
+
+  projectControl(root: string, store: JobStore, id: string) {
+    const dest = this.destination(root)
+    return store.projectControl(id, (job, revision) => {
+      invariant(job.root === root, 'Recovery receipt must belong to this exact checkout')
+      return this.followControl(dest, job.session, job.id, revision, job.result.replacement)
+    })
+  }
+
+  /** A settled answer stays immutable. A new observation has its own delivery receipt. */
+  followControl(
+    dest: string,
+    id: string,
+    original: string,
+    revision: number,
+    replacement?: string,
+  ) {
+    return this.atomic(() => {
+      const row = this.db
+        .prepare('SELECT * FROM requests WHERE dest=? AND id=? AND job=?')
+        .get(dest, id, original) as Request | undefined
+
+      if (!row || row.intent !== 'build') {
+        return
+      }
+
+      if (replacement) {
+        this.finish(id, 'failed', 'Original job closed; a separate replacement is being followed.')
+      } else if (row.state !== 'failed') {
+        this.resumeJob(id)
+        return
+      }
+
+      const key = `recovery:${id}:${revision}`
+
+      const existing = this.db
+        .prepare(
+          `SELECT 1 FROM requests WHERE source=? AND
+        (key=? OR (key GLOB ? AND job=? AND state='observing')) LIMIT 1`,
+        )
+        .get(row.source, key, `recovery:${id}:*`, replacement ?? original)
+
+      if (existing) {
+        return
+      }
+
+      if (Number(this.db.prepare('SELECT count(*) AS n FROM requests').get()!.n) >= 1024) {
+        return false as const
+      }
+
+      const kind = replacement ? 'Independent replacement' : 'Recovery'
+      this.db
+        .prepare(
+          `INSERT INTO requests(id,source,session,key,dest,intent,brief,token,state,job)
+        VALUES(?,?,?,?,?,'build',?,'','observing',?)`,
+        )
+        .run(
+          randomUUID(),
+          row.source,
+          row.session,
+          key,
+          dest,
+          `${kind} for ${id}: ${row.brief.slice(0, 120)}`,
+          replacement ?? original,
+        )
+    })
+  }
+
   observations(dest: string) {
     return this.db
       .prepare("SELECT id,job FROM requests WHERE dest=? AND state='observing'")
       .all(dest) as Pick<Request, 'id' | 'job'>[]
   }
 
-  settleObservation(id: string, state: 'done' | 'failed', reply: string) {
-    this.db
-      .prepare("UPDATE requests SET state=?,reply=? WHERE id=? AND state='observing'")
-      .run(state, reply.slice(0, 4000), id)
+  settleObservation(id: string, read: () => Job | undefined) {
+    this.atomic(() => {
+
+      // Serialize this read-only job snapshot with followControl's receipt reuse decision.
+      const job = read()
+
+      if (job?.status === 'queued' || job?.status === 'running') {
+        return
+      }
+
+      const { state, reply } = outcome(job)
+      this.db
+        .prepare(
+          `UPDATE requests SET state=?,reply=CASE WHEN key LIKE 'recovery:%'
+          THEN substr(brief,1,instr(brief,':')-1) || '. ' ELSE '' END || ?
+          WHERE id=? AND state='observing'`,
+        )
+        .run(state, reply.slice(0, 4000), id)
+    })
   }
 
   jobs(dest: string) {
@@ -813,6 +965,7 @@ export class HandoffStore {
       state,
       receiver: online ? (p.ready ? 'live' : 'starting') : 'offline',
       job: r.job || undefined,
+      ...(r.key.startsWith('recovery:') && { recoveryOf: r.key.split(':')[1] }),
       reply: r.reply || undefined,
     }
   }
@@ -852,7 +1005,7 @@ export class HandoffStore {
       .prepare(
         `SELECT DISTINCT p.* FROM projects p JOIN requests r
       ON r.dest=p.name WHERE r.source=? AND r.session=?
-      AND r.state IN ('pending','admitted','observing')`,
+      AND r.state IN ('pending','admitted','observing','job')`,
       )
       .all(source, session) as Project[]
 
@@ -877,7 +1030,7 @@ export class HandoffStore {
     const work = this.db
       .prepare(
         `SELECT 1 FROM requests WHERE dest=?
-          AND (state='admitted' OR (state='observing' AND reply=''
+          AND (state='admitted' OR (state='job' AND reply='') OR (state='observing' AND reply=''
             AND (token='' OR token<>?))) LIMIT 1`,
       )
       .get(p.name, p.token)
@@ -895,8 +1048,8 @@ export class HandoffStore {
     this.db
       .prepare(
         `UPDATE requests SET token=?,reply=?,state=CASE
-          WHEN state='observing' THEN state WHEN ?<>'' THEN 'failed' ELSE 'queued' END
-          WHERE dest=? AND state IN ('admitted','observing')`,
+          WHEN state IN ('job','observing') THEN state WHEN ?<>'' THEN 'failed' ELSE 'queued' END
+          WHERE dest=? AND state IN ('admitted','observing','job')`,
       )
       .run(token, failure, failure, p.name)
   }

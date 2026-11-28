@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import test, { type TestContext } from 'node:test'
-import { readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import type { AssistantMessage, Context } from '@earendil-works/pi-ai'
 import { createHarness } from '../src/extension.ts'
+import { HandoffStore } from '../src/handoff-store.ts'
+import { Receiver } from '../src/handoff-receiver.ts'
 import { runJob } from '../src/job-runner.ts'
 import { jobStore, outcomeType } from '../src/job-tools.ts'
 import { WorkersCatalog } from '../src/workers-data.ts'
@@ -31,7 +34,15 @@ async function host(
   const item = await fixture()
   const launches: string[] = []
   const launch = async (_store: unknown, id: string) => void launches.push(id)
-  const harness = createHarness({ jobs: { launch, tickMs: 15, retryMs: 60 } })
+  const harness = createHarness({
+    jobs: {
+      launch,
+      tickMs: 15,
+      retryMs: 60,
+      launchRoot: item.root,
+      agentDir: join(item.base, 'agent'),
+    },
+  })
   const contexts: Context[] = []
   const { session, runtime } = await captureSession(
     item.root,
@@ -44,6 +55,8 @@ async function host(
     },
   )
   t.after(async () => {
+    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
+    await session.waitForIdle()
     session.dispose()
     await runtime.settleCredentialWrites()
     await rm(item.base, { recursive: true, force: true })
@@ -259,6 +272,226 @@ test('a running stop waits for its outcome and never retries a sibling', async (
   assert.equal(h.store.get('j2').status, 'queued')
 })
 
+test('a destination user resumes the same retained job by title, not by session', async (t) => {
+  const guidance = 'Keep the saved file and set its value to 1.'
+  const retry = control('job_retry', { id: 'j1', guidance })
+  const h = await host(t, async (ctx) => {
+    const last = ctx.messages.at(-1)
+    return last?.role === 'user' &&
+      /Should we retry|Resume Set the value/.test(JSON.stringify(last.content))
+      ? retry
+      : 'Noted.'
+  })
+  await h.session.bindExtensions({
+    mode: 'tui',
+    uiContext: h.session.extensionRunner.getUIContext(),
+  })
+  const root = await realpath(h.root)
+  const peer = join(h.base, 'peer')
+  await mkdir(peer)
+  const agentDir = join(h.base, 'agent')
+  const mail = HandoffStore.open(agentDir, true)!
+  mail.enroll(root, 'reader')
+  mail.enroll(peer, 'catalog')
+  const noLaunch = () => assert.fail('Receiver must not restart the original request')
+  const owner = new Receiver(mail, root, 'reader', 'old', noLaunch)
+  assert.ok(owner.tick(false))
+  const id = mail.send(peer, 'source', 'reader', 'value', 'build', 'Set value', noLaunch)
+  assert.equal(mail.claim('reader', 'old')?.id, id)
+  const { job } = h.store.createOnce(
+    {
+      root,
+      session: id,
+      key: id,
+      spec: {
+        ...start,
+        mode: 'implement',
+        deliver: 'apply',
+        isolation: 'required',
+        model: 'capture/capture',
+      },
+    },
+    (j) => mail.attach(id, j.id),
+  )
+  const stopped = await runJob(h.store, job.id, async (req) => {
+    await writeFile(join(req.workspace, 'src/value.js'), '// retained\n')
+    return evidence(req, { verdict: 'blocked', summary: 'Choose the value.' })
+  })
+  assert.ok(stopped?.wip)
+  mail.finish(id, 'failed', 'Original failure')
+  mail.acknowledge('catalog', 'source', id)
+  mail.enter(root, h.session.sessionId, 'local-view', '')
+  await owner.close()
+  await h.session.prompt('Should we retry Set the value?')
+  await h.session.prompt(`Resume Set the value: ${guidance}`, { source: 'extension' })
+  assert.deepEqual(h.launches, [])
+  await h.session.prompt(`Resume Set the value: ${guidance}`)
+  assert.deepEqual(h.launches, [job.id], JSON.stringify(h.session.state.messages.slice(-4)))
+  const done = await runJob(h.store, job.id, async (req) => {
+    assert.equal(await readFile(join(req.workspace, 'src/value.js'), 'utf8'), '// retained\n')
+    assert.ok(req.task.includes(guidance))
+    await writeFile(join(req.workspace, 'src/value.js'), 'export const value = 1\n')
+    return evidence(req)
+  })
+  assert.equal(done?.status, 'done', done?.error)
+  assert.equal(done.session, job.session)
+  assert.ok(done.head)
+  assert.equal(await readFile(join(root, 'src/value.js'), 'utf8'), 'export const value = 1\n')
+  const reopened = HandoffStore.open(agentDir)!
+  const receipt = new Receiver(reopened, root, 'reader', 'new', noLaunch)
+
+  try {
+    assert.ok(receipt.tick(false))
+    const [linked] = reopened.recent('catalog', 'source')
+    const reply = reopened.observe(peer, linked!.id)
+    assert.equal(reply.recoveryOf, id)
+    assert.equal(reply.state, 'done')
+    assert.ok(reply.reply?.includes(done.head))
+    assert.equal(reopened.observe(peer, id).reply, 'Original failure')
+  } finally {
+    await receipt.close()
+  }
+
+  assert.equal(h.store.pendingEvents(job.session).length, 1)
+  await h.waitForOutcome()
+  assert.deepEqual(h.launches, [job.id])
+})
+
+test('a lost followed-stop wake is retried read-only in the destination session', async (t) => {
+  let lost = 0
+  let attempted = false
+  const h = await host(
+    t,
+    async (ctx) => {
+      if (!attempted && said(ctx).includes('Followed checkout jobs')) {
+        attempted = true
+        return control('job_retry', { id: 'j1', guidance: 'An unsolicited restart' })
+      }
+
+      return 'No action authorized.'
+    },
+    (pi) => ({
+      ...pi,
+      sendMessage(message, options) {
+        if (!lost && message.customType === outcomeType) {
+          lost++
+          return
+        }
+
+        pi.sendMessage(message, options)
+      },
+    }),
+  )
+  const root = await realpath(h.root)
+  const job = h.store.create({
+    root,
+    session: 'request',
+    spec: { ...start, mode: 'implement', deliver: 'apply', model: 'test' },
+  })
+  h.store.finish(job.id, 'needs_attention', { summary: 'Blocked: choose edition' })
+  h.store.offerStop(root, 'request', job.id, h.session.sessionId)
+  h.store.offerStop(root, 'request', job.id, h.session.sessionId)
+  const notice = await h.waitForOutcome()
+  assert.ok(notice.includes('Blocked: choose edition'), 'lost wake retains the local decision')
+  assert.ok(attempted)
+  assert.equal(lost, 1)
+  assert.deepEqual(h.launches, [])
+  assert.equal(h.store.get(job.id).status, 'needs_attention')
+  await h.until(() => h.store.pendingEvents(h.session.sessionId).length === 0)
+  h.store.offerStop(root, 'request', job.id, h.session.sessionId)
+  assert.deepEqual(h.store.pendingEvents(h.session.sessionId), [])
+})
+
+test('local guidance, cancel and close bind to one target and action', async (t) => {
+  let action = ''
+  let id = 'j1'
+  const detail = 'Keep the index.'
+  const h = await host(t, async () => {
+    const name = action
+    action = ''
+
+    if (!name) {
+      return 'Noted.'
+    }
+
+    return control(name, name === 'job_message' ? { id, text: detail } : { id, reason: detail })
+  })
+  const root = await realpath(h.root)
+  const input = {
+    root,
+    session: 'origin',
+    spec: {
+      ...start,
+      mode: 'implement' as const,
+      deliver: 'apply' as const,
+      model: 'capture/capture',
+    },
+  }
+  const queued = h.store.create(input)
+  const stopped = h.store.finish(h.store.create(input).id, 'needs_attention')
+  await h.session.bindExtensions({
+    mode: 'tui',
+    uiContext: h.session.extensionRunner.getUIContext(),
+  })
+  action = 'job_cancel'
+  await h.session.prompt(`Guide j1: ${detail}`)
+  assert.equal(h.store.get(queued.id).status, 'queued')
+  id = 'j2'
+  action = 'job_close'
+  await h.session.prompt('Close j1')
+  assert.equal(h.store.get(stopped.id).status, 'needs_attention')
+  id = 'j1'
+  action = 'job_message'
+  await h.session.prompt(`Guide j1: ${detail}`)
+  assert.deepEqual(h.store.takeMessages(queued.id), [detail])
+  action = 'job_cancel'
+  await h.session.prompt('Cancel j1')
+  assert.equal(h.store.get(queued.id).cancellation?.by, 'user')
+  await h.session.waitForIdle()
+  id = 'j2'
+  action = 'job_close'
+  await h.session.prompt(`Close j2: ${detail}`)
+  assert.equal(h.store.get(stopped.id).status, 'closed')
+  assert.deepEqual(h.launches, [])
+})
+
+test('a shared repository store does not confer authority across worktrees', async (t) => {
+  const guidance = 'Use the new decision'
+  let target = ''
+  const h = await host(t, async () => {
+    const id = target
+    target = ''
+    return id ? control('job_retry', { id, guidance }) : 'Noted.'
+  })
+  const git = (...args: string[]) => execFileSync('git', ['-C', h.root, ...args])
+  git('init', '-q', '--template=', '-b', 'main')
+  git('add', 'src/value.js')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'base')
+  const sibling = join(h.base, 'sibling')
+  git('worktree', 'add', '-q', '--detach', sibling)
+  assert.equal(jobStore(sibling), h.store)
+  await h.session.bindExtensions({
+    mode: 'tui',
+    uiContext: h.session.extensionRunner.getUIContext(),
+  })
+  const spec = { ...start, mode: 'implement' as const, deliver: 'apply' as const, model: 'test' }
+  const stale = h.store.create({
+    root: await realpath(h.root),
+    session: 'old-chat',
+    spec: { ...spec, checkoutIdentity: 'replaced directory' },
+  })
+  const foreign = h.store.create({ root: await realpath(sibling), session: 'worktree-chat', spec })
+
+  for (const job of [stale, foreign]) {
+    h.store.finish(job.id, 'needs_attention')
+    target = `j${job.number}`
+    await h.session.prompt(`Resume ${target}: ${guidance}`)
+    assert.equal(h.store.get(job.id).status, 'needs_attention')
+  }
+
+  assert.deepEqual(h.launches, [])
+})
+
 test('another session cannot control jobs even from code mode', async (t) => {
   const code = [
     'await Promise.allSettled([tools.job_cancel({id:"j1",reason:"stop"}),',
@@ -327,6 +560,10 @@ test('/jobs cancel stops the job and blocks an unsolicited retry', async (t) => 
   assert.match(delivered, /retry only on a new request from the user/)
   assert.equal(h.store.get('j1').status, 'cancelled')
   assert.equal(h.launches.length, 1)
+  await h.session.bindExtensions({
+    mode: 'tui',
+    uiContext: h.session.extensionRunner.getUIContext(),
+  })
   resume = true
   await h.session.prompt('Please resume j1 now.')
   assert.equal(h.store.get('j1').status, 'queued')

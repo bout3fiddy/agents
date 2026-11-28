@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, realpath, rm } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createHarness } from '../src/extension.ts'
@@ -97,6 +97,235 @@ test('a live destination sees a running job owned by a separate receiver', async
   }
 })
 
+test('a collected failure can be resumed, then superseded without replay', async (t) => {
+  const { base, root } = await fixture()
+  const checkout = await realpath(root)
+  const agentDir = join(base, 'agent')
+  const peer = join(base, 'peer')
+  await mkdir(peer)
+  const mail = HandoffStore.open(agentDir, true)!
+  mail.enroll(peer, 'catalog')
+  mail.enroll(checkout, 'reader')
+  const noLaunch = () => assert.fail('Unexpected receiver or replacement execution')
+  const receiver = new Receiver(mail, checkout, 'reader', 'background', noLaunch)
+  assert.ok(receiver.tick(false))
+  const request = mail.send(
+    peer,
+    'source-chat',
+    'reader',
+    'edition',
+    'build',
+    'Choose edition',
+    noLaunch,
+  )
+  assert.equal(mail.claim('reader', 'background')?.id, request)
+  const store = jobStore(checkout)
+  const spec = {
+    title: 'Catalog edition',
+    task: 'Set edition',
+    mode: 'implement' as const,
+    isolation: 'required' as const,
+    deliver: 'apply' as const,
+    writePaths: ['src/**'],
+    model: 'test',
+  }
+  const { job } = store.createOnce(
+    { root: checkout, session: request, key: request, spec },
+    (created) => mail.attach(request, created.id),
+  )
+  const adapter = join(root, '.pi/harness.json')
+  const { checks } = JSON.parse(await readFile(adapter, 'utf8'))
+  await writeFile(adapter, JSON.stringify({ checks: [{ ...checks[0], runner: 'host' }] }))
+  const stop = await runJob(store, job.id, async (req) => {
+    await writeFile(join(req.workspace, 'src/value.js'), '// kept\n')
+    return evidence(req, { verdict: 'blocked', summary: 'Choose the catalog edition.' })
+  })
+  assert.ok(stop?.wip)
+  receiver.tick(false)
+  assert.equal(mail.observe(peer, request).state, 'waiting')
+
+  // A receiver from before recovery support already reported the failure to its source.
+  mail.finish(request, 'failed', 'Original failure')
+  mail.acknowledge('catalog', 'source-chat', request)
+  const replacement = store.create({
+    root: checkout,
+    session: 'independent',
+    spec: { ...spec, title: 'Local catalog' },
+  })
+  let code = ''
+  let beforeTool: (() => void) | undefined
+  const launches: string[] = []
+  const host = await captureSession(
+    checkout,
+    agentDir,
+    [
+      createHarness({
+        handoffs: { agentDir, handle: noLaunch },
+        jobs: {
+          launchRoot: checkout,
+          launch: async (s, id) => {
+            launches.push(id)
+            await runJob(s, id, async (req) => {
+              assert.equal(await readFile(join(req.workspace, 'src/value.js'), 'utf8'), '// kept\n')
+              assert.match(req.task, /Use edition 13/)
+              return evidence(req)
+            })
+          },
+        },
+      }),
+    ],
+    async () => {
+      const command = code
+      code = ''
+
+      if (command) {
+        beforeTool?.()
+        beforeTool = undefined
+      }
+
+      return command
+        ? [{ type: 'toolCall', id: 'control', name: 'codemode', arguments: { code: command } }]
+        : [{ type: 'text', text: 'Noted.' }]
+    },
+  )
+  t.after(async () => {
+    await host.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
+    await host.session.waitForIdle()
+    host.session.dispose()
+    await receiver.close()
+    await rm(base, { recursive: true, force: true })
+  })
+  await host.session.bindExtensions({
+    mode: 'tui',
+    uiContext: host.session.extensionRunner.getUIContext(),
+  })
+  await host.session.waitForIdle()
+  const retry = 'text(await tools.job_retry({id:"j1",guidance:"Use edition 13"}))'
+  const chat = host.session.sessionId
+  mail.enter(checkout, 'other-chat', 'other-view', '')
+  mail.enter(checkout, chat, 'local-view', '')
+  const move = (session: string, viewer: string) => {
+    const [row] = mail.inbox(checkout, chat, { id: request }).rows
+    mail.moveHere(checkout, session, viewer, request, row!.revision)
+  }
+  beforeTool = () => move('other-chat', 'other-view')
+  code = retry
+  await host.session.prompt('Resume Catalog edition: Use edition 13')
+  assert.deepEqual(launches, [], 'moving the request invalidates an in-flight confirmation')
+  code = retry
+  await host.session.prompt('Resume Catalog edition: Use edition 13')
+  assert.deepEqual(launches, [], 'only the selected conversation can resume a peer job')
+  move(chat, 'local-view')
+  const followControl = HandoffStore.prototype.followControl
+  const fault = t.mock.method(
+    HandoffStore.prototype,
+    'followControl',
+    function (this: HandoffStore, ...args: Parameters<typeof followControl>) {
+      followControl.apply(this, args)
+      throw new Error('Lost acknowledgement after mail commit')
+    },
+    { times: 1 },
+  )
+  code = retry
+  await host.session.prompt('Resume Catalog edition: Use edition 13')
+  assert.deepEqual(launches, [job.id])
+  assert.equal(store.get(job.id).round, 2)
+  assert.equal(store.get(job.id).result.hostActions?.[0]?.capability, 'host-only-check')
+  assert.equal(fault.mock.callCount(), 1)
+  assert.equal(mail.observations('reader').length, 1)
+  receiver.tick(false)
+  assert.equal(mail.observe(peer, request).reply, 'Original failure')
+  const follow = mail.recent('catalog', 'source-chat')
+  assert.equal(follow.length, 1)
+  assert.equal(mail.observe(peer, follow[0]!.id).recoveryOf, request)
+  assert.equal(mail.observe(peer, follow[0]!.id).state, 'failed')
+  mail.acknowledge('catalog', 'source-chat', follow[0]!.id)
+  code = retry
+  await host.session.prompt('Resume Catalog edition: Use edition 13')
+  assert.deepEqual(launches, [job.id], 'unchanged host-only gate stays blocked')
+  const other = store.create({
+    root: checkout,
+    session: 'other-request',
+    key: 'other-request',
+    spec: { ...spec, title: 'Other peer build' },
+  })
+  code = `text(await tools.job_close({id:"j1",reason:"Follow it",replacement:"${other.id}"}))`
+  await host.session.prompt('Supersede Catalog edition with Other peer build')
+  assert.equal(store.get(job.id).status, 'needs_attention', 'cannot export another peer job')
+  code =
+    'text(await tools.job_close({id:"j1",reason:"Independent implementation",replacement:"j2"}))'
+  await host.session.prompt('Supersede Catalog edition with Local catalog')
+  assert.equal(store.get(job.id).status, 'closed')
+  assert.equal(store.get(job.id).result.replacement, replacement.id)
+  receiver.tick(false)
+  assert.equal(mail.observations('reader')[0]?.job, replacement.id)
+  assert.deepEqual(launches, [job.id])
+  store.requestCancel(replacement.id)
+  receiver.tick(false)
+  receiver.tick(false)
+  assert.equal(mail.recent('catalog', 'source-chat').length, 1)
+  assert.equal(mail.observe(peer, request).reply, 'Original failure')
+})
+
+test('a stale observation cannot settle an in-flight recovery receipt', async (t) => {
+  const item = await fixture()
+  const root = await realpath(item.root)
+  const peer = join(item.base, 'peer')
+  await mkdir(peer)
+  const mail = HandoffStore.open(join(item.base, 'agent'), true)!
+  mail.enroll(peer, 'catalog')
+  mail.enroll(root, 'reader')
+  const noLaunch = () => assert.fail('An observer cannot launch a job')
+  const receiver = new Receiver(mail, root, 'reader', 'owner', noLaunch)
+  t.after(async () => {
+    await receiver.close()
+    await rm(item.base, { recursive: true, force: true })
+  })
+  assert.ok(receiver.tick(false))
+  const id = mail.send(peer, 'source-chat', 'reader', 'edition', 'build', 'Set edition', noLaunch)
+  assert.equal(mail.claim('reader', 'owner')?.id, id)
+  const store = jobStore(root)
+  const job = await startScopedJob(
+    {
+      title: 'Edition',
+      mode: 'implement',
+      task: 'Set edition',
+      writePaths: ['src'],
+      key: id,
+      isolation: 'required',
+    },
+    root,
+    id,
+    'test',
+    async () => {},
+    (j) => mail.attach(id, j.id),
+  )
+  store.finish(job.id, 'needs_attention')
+  mail.finish(id, 'failed', 'Original failure')
+  mail.followControl('reader', id, job.id, 1)
+  const [receipt] = mail.observations('reader')
+  const settle = mail.settleObservation.bind(mail)
+  t.mock.method(
+    mail,
+    'settleObservation',
+    (...args: Parameters<typeof settle>) => {
+      const current = store.get(job.id)
+      store.control(job.id, 'destination', store.fence(current), (j) =>
+        store.requeue(j.id, 'Use 13'),
+      )
+      mail.projectControl(root, store, job.id)
+      settle(...args)
+    },
+    { times: 1 },
+  )
+  receiver.tick(false)
+  assert.equal(mail.observe(peer, receipt!.id).state, 'observing')
+  store.finish(job.id, 'done', { result: { checks: [{ check: 'contract', status: 'passed' }] } })
+  receiver.tick(false)
+  assert.equal(mail.observe(peer, receipt!.id).state, 'done')
+  assert.equal(mail.observe(peer, id).reply, 'Original failure')
+})
+
 test('linked build admission and fenced answer', { timeout: 20000 }, async (t) => {
   const { base, root } = await fixture()
   const checkout = await realpath(root)
@@ -126,6 +355,7 @@ test('linked build admission and fenced answer', { timeout: 20000 }, async (t) =
   t.after(async () => {
     for (const { session } of hosts) {
       await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
+      await session.waitForIdle()
       await session.dispose()
     }
 
