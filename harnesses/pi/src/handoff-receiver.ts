@@ -66,23 +66,35 @@ export class Receiver {
       const store = jobStore(this.root)
       store.reconcile()
 
+      let working = false
+
       for (const item of jobs) {
         const job = store.find(item.job)
 
-        if (!job || job.session !== item.id) {
+        if (!job || job.id !== item.job || job.root !== this.root || job.session !== item.id) {
           this.mail.finish(item.id, 'failed', 'Destination job record is missing; inspect locally.')
+        } else if (job.status === 'needs_attention' && job.result.question && !job.cancellation) {
+
+          // A pending human decision does not settle the request or hold up the next handoff.
+          this.mail.markWaiting(item.id)
+          continue
         } else if (job.status !== 'running' && job.status !== 'queued') {
           this.mail.finish(
             item.id,
             job.status === 'done' ? 'done' : 'failed',
             `${job.status}: ${job.summary || job.error || 'Inspect the destination job.'}`,
           )
-        } else if (job.status === 'queued' && Date.now() - Date.parse(job.createdAt) > 60_000) {
+        } else if (job.status === 'queued' && Date.now() - Date.parse(job.updatedAt) > 60_000) {
           store.failUnclaimed(job.id)
+        } else {
+          this.mail.resumeJob(item.id)
+          working = true
         }
       }
 
-      return true
+      if (working) {
+        return true
+      }
     }
 
     if (this.handling) {

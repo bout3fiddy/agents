@@ -372,6 +372,9 @@ async function runChecks(run: Run, after: Map<string, Buffer>): Promise<Receipt[
   }
 
   await atomicJson(join(jobDirectory(store, job.id), 'receipts.json'), receipts)
+  store.update(job.id, {
+    result: { checks: receipts.map(({ check, status }) => ({ check, status })) },
+  })
   return receipts
 }
 
@@ -431,6 +434,7 @@ async function work(run: Run): Promise<Candidate | Outcome> {
       return attention(`Blocked: ${result.summary}`, {
         changed,
         hostActions: result.hostActions,
+        ...(result.question && !result.hostActions?.length && { question: result.question }),
         model: evidence.model,
       })
     }

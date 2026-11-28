@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, realpathSync, renameSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { invariant } from './invariant.ts'
@@ -49,6 +49,7 @@ export type JobStatus =
   (typeof activeStatuses)[number] | 'done' | 'needs_attention' | 'cancelled' | 'closed'
 
 export type JobResult = {
+  question?: string
   changed?: string[]
   checks?: { check: string; status: string }[]
   hostActions?: { capability: string; reason: string }[]
@@ -439,6 +440,35 @@ export class JobStore {
     })
   }
 
+  /** A destination human may answer only the decision they saw, never retry an arbitrary job.
+   * Lock the job store before reading the mail link (same lock order as createOnce). */
+  answerDecision(root: string, request: string, round: number, answer: string, link: () => string) {
+    const text = answer.trim()
+
+    if (!text || text.length > jobLimits.message) {
+      throw new Error(`Answer must be 1–${jobLimits.message} characters`)
+    }
+
+    return this.transaction(() => {
+      const id = link()
+      const job = this.get(id)
+
+      if (
+        job.id !== id ||
+        job.root !== root ||
+        job.session !== request ||
+        job.round !== round ||
+        job.status !== 'needs_attention' ||
+        job.cancellation ||
+        !job.result.question
+      ) {
+        throw new Error('That job is not waiting for this answer')
+      }
+
+      return this.requeue(job.id, text)
+    })
+  }
+
   /** Put a stopped job back in the queue for another run from its latest commit. */
   requeue(id: string, guidance?: string, lastUserAt = 0): Job {
     return this.transaction(() => {
@@ -460,7 +490,9 @@ export class JobStore {
         this.addMessage(id, guidance)
       }
 
-      return this.update(id, { status: 'queued', phase: 'queued', summary: undefined })
+      const result = { ...job.result }
+      delete result.question
+      return this.update(id, { status: 'queued', phase: 'queued', summary: undefined, result })
     })
   }
 
@@ -561,6 +593,43 @@ export class JobStore {
         .run(new Date().toISOString(), id)
       return rows.map((row) => row.text)
     })
+  }
+}
+
+/** Observation must not bootstrap traces, initialize a missing DB or set aside an old version. */
+export function readJobRecords(root: string) {
+  const directory = new StateStore(primaryRoot(root), undefined, false).directory
+  const path = join(directory, 'jobs.db')
+
+  const file = lstatSync(path, { throwIfNoEntry: false })
+
+  if (!file) {
+    return undefined
+  }
+
+  if (!file.isFile() || realpathSync(path) !== path) {
+    throw new Error('Project job records must be a regular file in the checkout')
+  }
+
+  const db = new DatabaseSync(path, { readOnly: true, timeout: 2000 })
+
+  try {
+    if (db.prepare('PRAGMA user_version').get()?.user_version !== schemaVersion) {
+      db.close()
+      return undefined
+    }
+
+    const linked = db.prepare('SELECT * FROM jobs WHERE id=? AND session=? AND root=?')
+    return {
+      find(id: string, request: string) {
+        const row = linked.get(id, request, root)
+        return row && toJob(row as Row)
+      },
+      close: () => db.close(),
+    }
+  } catch (error) {
+    db.close()
+    throw error
   }
 }
 

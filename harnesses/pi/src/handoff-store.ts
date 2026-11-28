@@ -17,6 +17,7 @@ import {
   type KnownCheckout,
 } from './handoff-known.ts'
 import { DatabaseSync } from 'node:sqlite'
+import { ConversationRoutes, routingSchema } from './handoff-routing.ts'
 import { invariant } from './invariant.ts'
 import { gitWorktreeRoot } from './tiger-style.ts'
 import { installPath } from './pi-host.ts'
@@ -43,7 +44,7 @@ export type Request = {
   brief: string
   key: string
   token: string
-  state: 'queued' | 'handling' | 'job' | 'done' | 'failed'
+  state: 'queued' | 'handling' | 'job' | 'waiting' | 'done' | 'failed'
   reply: string
   job: string
 }
@@ -154,7 +155,11 @@ export class HandoffStore {
     private db: DatabaseSync,
     readonly agentDir: string,
     private now: () => number,
-  ) {}
+  ) {
+    this.conversations = new ConversationRoutes(db, now, leaseMs)
+  }
+
+  private readonly conversations: ConversationRoutes
 
   static discover(cwd: string, agent = dirname(installPath())) {
     const mail = this.connect(agent, 'read', Date.now)
@@ -234,6 +239,10 @@ export class HandoffStore {
         job TEXT NOT NULL DEFAULT '', reply TEXT NOT NULL DEFAULT '', notified INTEGER DEFAULT 0,
         UNIQUE(source,key));
     `)
+      }
+
+      if (mode !== 'read') {
+        db.exec(routingSchema)
       }
 
       return new HandoffStore(db, realpathSync(agent), now)
@@ -324,6 +333,7 @@ export class HandoffStore {
           )
         }
 
+        this.db.prepare('DELETE FROM viewers WHERE dest=?').run(existing.name)
         this.db
           .prepare("UPDATE projects SET name=?, token='', ready=0 WHERE root=?")
           .run(name, root)
@@ -358,6 +368,7 @@ export class HandoffStore {
         throw new Error('Collect and forget retained requests at their sources before leaving')
       }
 
+      this.db.prepare('DELETE FROM viewers WHERE dest=?').run(p.name)
       this.db.prepare('DELETE FROM projects WHERE name=?').run(p.name)
     })
   }
@@ -422,6 +433,7 @@ export class HandoffStore {
     intent: Intent,
     brief: string,
     start: StartReceiver,
+    priorId = '',
   ) {
     if (
       !['discuss', 'build'].includes(intent) ||
@@ -447,7 +459,12 @@ export class HandoffStore {
         .get(source, key) as Request | undefined
 
       if (prior) {
-        if (prior.dest !== dest || prior.brief !== brief || prior.intent !== intent) {
+        if (
+          prior.dest !== dest ||
+          prior.brief !== brief ||
+          prior.intent !== intent ||
+          this.conversations.prior(prior.id) !== priorId
+        ) {
           throw new Error('Request key already used with different content')
         }
 
@@ -467,6 +484,7 @@ export class HandoffStore {
         throw new Error('Destination checkout was replaced or is unsafe')
       }
 
+      const origin = priorId ? this.conversations.origin(priorId, source, dest) : ''
       const id = randomUUID()
       let token = p.token
       let failure = ''
@@ -504,6 +522,7 @@ export class HandoffStore {
           failure ? 'failed' : 'queued',
           failure,
         )
+      this.conversations.assign(dest, source, id, brief, priorId, origin)
       return id
     })
   }
@@ -556,7 +575,9 @@ export class HandoffStore {
 
   finish(id: string, state: 'done' | 'failed', reply: string) {
     this.db
-      .prepare(`UPDATE requests SET state=?,reply=? WHERE id=? AND state IN ('handling','job')`)
+      .prepare(
+        `UPDATE requests SET state=?,reply=? WHERE id=? AND state IN ('handling','job','waiting')`,
+      )
       .run(state, reply.slice(0, 4000), id)
   }
 
@@ -588,9 +609,76 @@ export class HandoffStore {
     })
   }
 
+  /** UI reads and moves use the verified launch checkout, never a peer-supplied route. */
+  private destination(root: string) {
+    const p = this.local(root)
+
+    if (!p) {
+      throw new Error('Unknown destination checkout')
+    }
+
+    return p.name
+  }
+
+  enter(root: string, session: string, host: string, topics: string) {
+    this.atomic(() => this.conversations.pulse(this.destination(root), session, host, topics))
+  }
+
+  exitViewer(host: string) {
+    this.conversations.leave(host)
+  }
+
+  inbox(
+    root: string,
+    session: string,
+    options: {
+      id?: string
+      followed?: boolean
+      offset?: number
+      limit?: number
+    } = {},
+  ) {
+    const dest = this.destination(root)
+    return {
+      total: this.conversations.count(dest),
+      rows: this.conversations.rows(
+        dest,
+        session,
+        options.id,
+        options.followed,
+        options.offset,
+        options.limit,
+      ),
+    }
+  }
+
+  moveHere(root: string, session: string, host: string, id: string, revision: number) {
+    this.atomic(() => this.conversations.move(this.destination(root), session, host, id, revision))
+  }
+
+  checkAnswer(root: string, session: string, host: string, id: string, revision: number) {
+    const dest = this.destination(root)
+    this.conversations.requireViewer(dest, session, host)
+    const row = this.conversations.rows(dest, session, id)[0]
+
+    if (!row?.here || row.revision !== revision || row.state !== 'waiting' || !row.job) {
+      throw new Error('This conversation is not following that active request')
+    }
+
+    return row.job
+  }
+
+  markWaiting(id: string) {
+    this.db.prepare("UPDATE requests SET state='waiting' WHERE id=? AND state='job'").run(id)
+  }
+
+  resumeJob(id: string) {
+    this.db.prepare("UPDATE requests SET state='job' WHERE id=? AND state='waiting'").run(id)
+  }
+
   jobs(dest: string) {
     return this.db
-      .prepare("SELECT id,job FROM requests WHERE dest=? AND state='job'")
+      .prepare("SELECT id,job FROM requests WHERE dest=? AND state IN ('job','waiting')")
       .all(dest) as Pick<Request, 'id' | 'job'>[]
   }
 

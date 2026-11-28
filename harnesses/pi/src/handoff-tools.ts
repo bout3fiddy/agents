@@ -10,6 +10,8 @@ import { structuredResult } from './file-tools.ts'
 import { capturePiHost, installPath } from './pi-host.ts'
 import { HandoffStore, identity } from './handoff-store.ts'
 import { registerProjects } from './handoff-projects.ts'
+import { IncomingConversation, registerInbox } from './handoff-inbox.ts'
+import type { Launcher } from './job-runner.ts'
 import { installedReceiver, Receiver } from './handoff-receiver.ts'
 import type { HandleRequest } from './handoff-session.ts'
 
@@ -17,6 +19,7 @@ export type HandoffOptions = {
   agentDir: string
   wrapper?: string
   handle?: HandleRequest
+  launch?: Launcher
   tickMs?: number
 }
 const readyType = 'pi-project-result'
@@ -85,11 +88,14 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
   const agentDir = options?.agentDir ?? dirname(installPath())
   let origin: KnownCheckout | undefined
   let receiver: Receiver | undefined
+  let inbox: IncomingConversation | undefined
   let timer: NodeJS.Timeout | undefined
   const ledger = new DeliveryLedger()
   pi.on('tool_call', (event) => {
     if (
-      ['project_list', 'project_send', 'project_status'].includes(event.toolName) &&
+      ['project_list', 'project_send', 'project_status', 'project_incoming'].includes(
+        event.toolName,
+      ) &&
       !event.parentToolCallId
     ) {
       return { block: true, reason: 'Call project handoff tools in codemode.' }
@@ -129,6 +135,18 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
 
     return receiver
   }
+  registerInbox(pi, (ctx) => {
+    if (!inbox || inbox.root !== sourceRoot() || inbox.session !== liveSession(ctx)) {
+      throw new Error('No incoming work at this interactive checkout')
+    }
+
+    return inbox
+  })
+  pi.on('input', (event, ctx) => {
+    if (event.source === 'interactive' && inbox && inbox.session === liveSession(ctx)) {
+      inbox.note(event.text)
+    }
+  })
   pi.registerTool({
     name: 'project_list',
     label: 'Discover known projects',
@@ -155,6 +173,15 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
         key: Type.String({ maxLength: 80 }),
         intent: Type.Union([Type.Literal('discuss'), Type.Literal('build')]),
         brief: Type.String({ minLength: 1, maxLength: 8000 }),
+        priorId: Type.Optional(
+          Type.String({
+            minLength: 36,
+            maxLength: 36,
+            description:
+              'When responding to an earlier request FROM this destination, link its ID ' +
+              'to show this follow-up in the originating conversation.',
+          }),
+        ),
       },
       { additionalProperties: false },
     ),
@@ -171,6 +198,7 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
         args.intent,
         args.brief,
         start,
+        args.priorId,
       )
       return structuredResult(mail.observe(root, id))
     },
@@ -237,6 +265,8 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
 
   const detach = () => {
     const previous = receiver
+    inbox?.close()
+    inbox = undefined
     receiver = undefined
     return previous?.close().catch(() => {
       console.error(
@@ -306,6 +336,7 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
     }
 
     origin = launchOrigin(launched, agentDir)
+    let displayError = ''
     const tick = () => {
       try {
         const session = liveSession(ctx)
@@ -326,6 +357,26 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
           }
 
           notify(ctx, session, receiver)
+
+          try {
+            inbox ??= new IncomingConversation(
+              receiver.mail,
+              root,
+              session,
+              randomUUID(),
+              ctx,
+              options?.launch,
+            )
+            inbox.render()
+            displayError = ''
+          } catch (error) {
+
+            // A display failure must not release a receiver or abort a separate request turn.
+            if (displayError !== String(error)) {
+              displayError = String(error)
+              ctx.ui.notify(`Incoming display unavailable: ${displayError}`, 'warning')
+            }
+          }
         }
       } catch (error) {
         ctx.ui.notify(`Project handoff receiver stopped: ${String(error)}`, 'error')

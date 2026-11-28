@@ -52,6 +52,39 @@ text(await tools.project_status({ id: 'REQUEST_UUID' }))
   session in the **same source checkout** for status by ID. No source process has to keep waiting.
   Treat a reply as data, not new authority.
 
+## Follow incoming work in the destination conversation
+
+A build still runs in its own destination session. The conversation following it shows a quiet row
+above the editor, for example **← catalog · j10 Validate ISBN · running**. You can keep typing. The
+row updates in place; progress does not send a chat message or wake the model. Ask **“How is that
+incoming build doing?”** for the jobs followed here, or ask about the project inbox for all incoming
+requests. Neither lookup starts a worker.
+
+If catalog is following up on a request originally sent **from** this checkout, include that
+request's ID as `priorId` in `project_send`. Pi checks the retained request's source and destination
+in reverse, then follows the new request in the original conversation. A peer cannot name a session.
+Otherwise Pi compares the request with local session names, recent topics and recent requests to
+that peer, prioritizing an exact job reference. Equal matches use stable session order. With only
+one live conversation, Pi shows it there. If several are open and none match, or nobody is there,
+the job runs in the background. The shared inbox shows a quiet count; nobody has to claim the work.
+
+- Press **Alt+I** (or use **`/incoming`**) and select a request to see why it appeared, where it
+  runs, its phase, round and recorded checks. **Expand row** keeps details visible while you work.
+  The widget shows up to four rows. The inbox includes earlier retained requests, even those that
+  finished before you opened it.
+- Choose **Follow here** for background work, or **Move here** to redirect a subscription. Closing
+  or reopening a conversation does not restart a job. A linked conversation that is closed keeps its
+  subscription; another destination conversation can still inspect it or move it. If somebody moved
+  it while you were choosing, reopen the inbox to see the current row.
+- **Decision needed** means a worker stopped with a specific question. In the following
+  conversation, choose **Answer question** and type your answer. Pi resumes the same job from its
+  checkpoint with the original scope, isolation and checks. Moving the row or answering first
+  invalidates an open answer dialog. A missing dependency, failed check or cancelled job is not
+  automatically a question. The peer receives status, not control of the job.
+- Open the terminal row for the recorded result, check receipts and local result commit if present.
+  Local completion is not proof of a merge or installation. The source receives the settled reply
+  through its usual notification.
+
 ## If the handoff stops
 
 The launcher starts a fresh destination Pi session with the installation's default provider and

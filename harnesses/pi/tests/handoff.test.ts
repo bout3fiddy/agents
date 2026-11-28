@@ -14,6 +14,9 @@ import { jobStore, startScopedJob } from '../src/job-tools.ts'
 import { shellQuote } from '../src/pi-host.ts'
 import { harnessRoot } from '../src/project.ts'
 import { fixture } from './support.ts'
+import { captureSession } from './session-support.ts'
+import { createHarness } from '../src/extension.ts'
+import { jobDirectory, type Job } from '../src/job-store.ts'
 
 const exec = promisify(execFile)
 
@@ -291,6 +294,52 @@ test('a replacement receiver collects the job without replaying the turn', async
   }
 })
 
+async function inspectCompleted(root: string, agentDir: string, job: Job) {
+  const { session } = await captureSession(
+    root,
+    agentDir,
+    [createHarness({ handoffs: { agentDir } })],
+    async () => assert.fail('Reading the terminal row must not start a model'),
+  )
+  let detail = ''
+
+  try {
+    await session.bindExtensions({
+      mode: 'tui',
+      uiContext: {
+        ...session.extensionRunner.getUIContext(),
+        select: async (title, choices) => {
+          if (title === 'Project inbox') {
+            return choices.find((choice) => choice.includes(`j${job.number} `))
+          }
+
+          detail = title
+          return undefined
+        },
+      },
+    })
+    await session.prompt('/incoming')
+    assert.ok(detail.includes(job.status), detail)
+    assert.ok(detail.includes(job.summary!), detail)
+    assert.match(detail, /Merge and installation not established/)
+
+    if (job.status === 'done') {
+      const directory = jobDirectory(jobStore(root), job.id)
+      const receipts = JSON.parse(await readFile(join(directory, 'receipts.json'), 'utf8'))
+      assert.ok(receipts.length > 0)
+
+      for (const receipt of receipts) {
+        assert.ok(detail.includes(`${receipt.check}: ${receipt.status}`), detail)
+      }
+
+      assert.ok(job.head && detail.includes(job.head), detail)
+    }
+  } finally {
+    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
+    await session.dispose()
+  }
+}
+
 async function coldSend(t: TestContext, blocked: boolean) {
   const { base, root } = await fixture()
   t.after(() => rm(base, { recursive: true, force: true }))
@@ -406,6 +455,7 @@ async function coldSend(t: TestContext, blocked: boolean) {
   await waitFor(() => mail.observe(source, discuss).state === 'done')
   assert.match(mail.observe(source, discuss).reply!, /Discussion reply/)
   await waitFor(() => mail.list()[0]?.presence === 'offline')
+  await inspectCompleted(root, agentDir, recorded)
   assert.equal(jobStore(root).list().length, 1)
 }
 
