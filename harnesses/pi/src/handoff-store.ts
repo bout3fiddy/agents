@@ -739,7 +739,7 @@ export class HandoffStore {
 
       if (
         dest !== route.destination ||
-        !row?.here ||
+        !row ||
         row.revision !== route.revision ||
         row.intent !== 'build' ||
         row.job !== job.id

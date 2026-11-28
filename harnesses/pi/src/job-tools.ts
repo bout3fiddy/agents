@@ -783,7 +783,9 @@ function registerTools(pi: ExtensionAPI, launch: Launcher, human: HumanJobContro
     label: 'Retry stopped job',
     description:
       'Resume from the last checkpoint. Another origin requires local interactive input: ' +
-      'Resume TITLE: exact guidance. Pass that guidance verbatim. ' +
+      'Resume TITLE: guidance or Continue jN: guidance. Pass guidance verbatim. ' +
+      'For “Continue jN with that decision”, use the preceding local human decision verbatim; ' +
+      'if unclear, ask for explicit guidance. ' +
       'Supply guidance, not a new brief. Respect a user stop unless the user asks to resume.',
     parameters: Type.Object(
       {

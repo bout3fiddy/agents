@@ -26,22 +26,27 @@ export function jobSelection(
   root: string,
   session: string,
   agentDir?: string,
+  previousInput?: string,
 ) {
   if (prompt.length > 8400) {
     return undefined
   }
 
   const [command, ...body] = prompt.trim().split(': ')
-  const match = /^(?:please )?(retry|resume|guide|cancel|close|supersede) ([^:\n?]+?)$/i.exec(
-    command!,
-  )
+  const continuation = /^(?:please )?(continue) (j\d+)( with that decision)?[.!]?$/i.exec(command!)
+  const match =
+    continuation ??
+    /^(?:please )?(retry|resume|guide|cancel|close|supersede) ([^:\n?]+?)$/i.exec(command!)
+  const detail = continuation?.[3] && !body.length ? previousInput : body.join(': ').trim()
 
-  if (!match) {
+  if (!match || (continuation && !detail)) {
     return undefined
   }
 
   const verb = match[1]!.toLowerCase()
-  const action = (verb === 'resume' ? 'retry' : verb === 'guide' ? 'message' : verb) as Action
+  const action = (
+    verb === 'resume' || continuation ? 'retry' : verb === 'guide' ? 'message' : verb
+  ) as Action
   const names = action === 'supersede' ? match[2]!.split(/ with /i) : [match[2]!]
   const label = /^(j\d+)(?: now)?[.!]?$/i.exec(names[0]!)
   const job = store.target(root, label?.[1] ?? names[0]!)
@@ -69,7 +74,7 @@ export function jobSelection(
 
       if (row || requestOrigin) {
         if (
-          !row?.here ||
+          !row ||
           row.job !== job.id ||
           row.intent !== 'build' ||
           job.spec.isolation !== 'required' ||
@@ -92,7 +97,7 @@ export function jobSelection(
     prompt,
     action,
     job,
-    detail: body.join(': ').trim(),
+    detail: detail ?? '',
     session,
     checkout: root,
     identity: checkoutIdentity,
@@ -137,13 +142,24 @@ export function humanJobControl(
 ) {
   let pending: Selection | undefined
   let current: Selection | undefined
+
+  // Keep one human utterance as data, never as authority. Only an exact new imperative acts.
+  type LocalInput = { text: string; session: string; identity: string }
+  let previous: LocalInput | undefined
+  let candidate: LocalInput | undefined
   const reset = () => {
+    candidate = undefined
     pending = undefined
     current = undefined
   }
-  pi.on('session_shutdown', reset)
+  pi.on('session_shutdown', () => {
+    previous = undefined
+    reset()
+  })
   pi.on('agent_settled', reset)
   pi.on('input', (event, ctx) => {
+    const context = previous
+    previous = undefined
     reset()
 
     if (
@@ -160,11 +176,24 @@ export function humanJobControl(
     const session = liveSession(ctx)
 
     if (root === realpathSync(launchRoot) && session) {
-      pending = jobSelection(event.text, open(root), root, session, agentDir)
+      const checkout = identity(root)
+      const prior =
+        context?.session === session && context.identity === checkout ? context.text : undefined
+      pending = jobSelection(event.text, open(root), root, session, agentDir, prior)
+
+      if (!pending && event.text.length <= 8000) {
+        candidate = { text: event.text, session, identity: checkout }
+      }
     }
   })
   pi.on('before_agent_start', (event) => {
     current = event.messageType === 'user' && event.prompt === pending?.prompt ? pending : undefined
+
+    if (event.messageType === 'user' && event.prompt === candidate?.text) {
+      previous = candidate
+    }
+
+    candidate = undefined
     pending = undefined
   })
   const apply = (
