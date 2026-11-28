@@ -125,6 +125,15 @@ export const resultSchema = Type.Object(
     ),
     databaseImpact: Type.Boolean(),
     evidence: Type.Array(Type.String({ maxLength: 1000 }), { maxItems: 30 }),
+    question: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 1000,
+        description:
+          'Only when blocked on a human decision: one question answerable within scope. ' +
+          'For missing capabilities use hostActions instead.',
+      }),
+    ),
     hostActions: Type.Optional(
       Type.Array(
         Type.Object({
@@ -281,6 +290,13 @@ export function completedResult(verdict: WorkerResult['verdict'], readOnlyReport
 export function validateResult(value: unknown): WorkerResult {
   if (!Check(resultSchema, value) && !Check(engineeringResultSchema, value)) {
     throw new Error('Invalid worker result')
+  }
+
+  if (
+    value.question !== undefined &&
+    (value.verdict !== 'blocked' || !value.question.trim() || value.hostActions?.length)
+  ) {
+    throw new Error('A human question must be a decision blocker, not a host action')
   }
 
   if (value.verdict === 'pass' && value.findings.some((item) => item.severity === 'required')) {

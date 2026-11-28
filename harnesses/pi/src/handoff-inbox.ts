@@ -1,0 +1,301 @@
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
+import { Type } from 'typebox'
+import { structuredResult } from './file-tools.ts'
+import { liveSession } from './delivery.ts'
+import { topicKeys, type Incoming } from './handoff-routing.ts'
+import type { HandoffStore } from './handoff-store.ts'
+import { jobLabel, readJobRecords } from './job-store.ts'
+import { launchJob, type Launcher } from './job-runner.ts'
+import { jobStore } from './job-tools.ts'
+
+const widget = 'project-incoming'
+const pageSize = 12
+
+function line(text: string, limit: number) {
+  return text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').slice(0, limit)
+}
+
+/** Read only a bounded suffix of this session's current branch, never another transcript. */
+function recentTopic(ctx: ExtensionContext) {
+  const manager = ctx.sessionManager
+  let entry = manager.getLeafEntry()
+
+  for (let count = 0; entry && count < 24; count++) {
+    if (entry.type === 'message' && entry.message.role === 'user') {
+      const { content } = entry.message
+      return typeof content === 'string'
+        ? content.slice(0, 512)
+        : (content
+            .slice(0, 4)
+            .find((part) => part.type === 'text')
+            ?.text.slice(0, 512) ?? '')
+    }
+
+    entry = entry.parentId ? manager.getEntry(entry.parentId) : undefined
+  }
+
+  return ''
+}
+
+export class IncomingConversation {
+  private records: ReturnType<typeof readJobRecords>
+  private last = ''
+  private expanded = ''
+  private topics: string
+  private beat = -Infinity
+  constructor(
+    readonly mail: HandoffStore,
+    readonly root: string,
+    readonly session: string,
+    private host: string,
+    private ctx: ExtensionContext,
+    private launch: Launcher = launchJob,
+  ) {
+    this.topics = this.keys(recentTopic(ctx))
+  }
+
+  close() {
+    this.records?.close()
+    this.mail.exitViewer(this.host)
+
+    if (this.last && liveSession(this.ctx)) {
+      this.ctx.ui.setWidget(widget, undefined)
+    }
+  }
+
+  private keys(text: string) {
+    const label = this.ctx.sessionManager.getSessionName()?.slice(0, 128) ?? ''
+    return topicKeys(`${label} ${text.slice(0, 512)}`)
+  }
+
+  note(text: string) {
+    this.topics = this.keys(text)
+    this.beat = -Infinity
+    this.render()
+  }
+
+  private project(row: Incoming) {
+    if (row.job) {
+      this.records ??= readJobRecords(this.root)
+    }
+
+    const job = row.job ? this.records?.find(row.job, row.id) : undefined
+    const title = line(job?.spec.title ?? row.title, 90)
+    const state = job?.status ?? (row.job ? `${row.state} · job record unavailable` : row.state)
+    const question =
+      job?.status === 'needs_attention' && !job.cancellation && row.state === 'waiting'
+        ? job.result.question
+        : undefined
+    return {
+      request: row.id,
+      source: line(row.source, 80),
+      title,
+      state,
+      job: job && jobLabel(job),
+      reason: row.reason,
+      execution: `Isolated destination work · ${this.root}`,
+      round: job?.round,
+      progress: job ? `${line(job.phase, 120)} · round ${job.round}` : undefined,
+      checks: job?.result.checks
+        ?.slice(0, 32)
+        .map((c) => `${line(c.check, 80)}: ${line(c.status, 40)}`),
+      question: question && line(question, 1000),
+      result: line(job?.summary || job?.error || row.reply, 4000) || undefined,
+      blocker: job?.result.hostActions?.map((action) => line(action.reason, 300)).join('; '),
+      commit: job?.head,
+      delivery:
+        job?.status === 'done' && job.head && job.spec.deliver === 'apply'
+          ? 'Applied to destination checkout'
+          : undefined,
+      publication: 'Merge and installation not established',
+    }
+  }
+
+  private summary(view: ReturnType<IncomingConversation['project']>) {
+    const id = view.job ?? view.request.slice(0, 8)
+    const suffix = view.question ? ' · decision needed' : ''
+    return `← ${view.source} · ${id} ${view.title} · ${view.state}${suffix}`
+  }
+
+  private detail(view: ReturnType<IncomingConversation['project']>) {
+    return [
+      view.reason,
+      line(view.execution, 200),
+      view.progress,
+      view.checks?.length
+        ? `Last recorded checks: ${view.checks.join(', ')}`
+        : 'Checks: no receipt yet',
+      view.question && `Decision needed: ${view.question}`,
+      view.result,
+      view.blocker,
+      view.delivery,
+      view.commit && `Local result: ${view.commit}`,
+      view.publication,
+    ]
+      .filter(Boolean)
+      .join('\n')
+  }
+
+  render() {
+    const now = Date.now()
+
+    if (now < this.beat || now - this.beat >= 5000) {
+      this.mail.enter(this.root, this.session, this.host, this.topics)
+      this.beat = now
+    }
+
+    const { total, rows } = this.mail.inbox(this.root, this.session, { followed: true, limit: 4 })
+
+    if (this.expanded && !rows.some((row) => row.id === this.expanded)) {
+      const pinned = this.mail.inbox(this.root, this.session, { id: this.expanded, followed: true })
+
+      if (pinned.rows[0]) {
+        rows.splice(3, 1, pinned.rows[0])
+      }
+    }
+
+    const lines = rows.flatMap((row) => {
+      const view = this.project(row)
+      return row.id === this.expanded
+        ? [this.summary(view), this.detail(view)]
+        : [this.summary(view)]
+    })
+
+    if (total) {
+      lines.push(`Project inbox · ${total} · Alt+I for details`)
+    }
+
+    const display = lines.join('\n')
+
+    if (display !== this.last) {
+      this.ctx.ui.setWidget(widget, lines.length ? lines : undefined)
+      this.last = display
+    }
+  }
+
+  status(id?: string, inbox = false, offset = 0) {
+    const { rows, total } = this.mail.inbox(this.root, this.session, {
+      id,
+      followed: !inbox,
+      limit: pageSize,
+      offset,
+    })
+    const requests = rows.map((row) => this.project(row))
+    return { ...(inbox ? { requests } : { followed: requests }), projectInbox: total }
+  }
+
+  private async answer(row: Incoming, round: number, answer: string) {
+    const store = jobStore(this.root)
+    const job = store.answerDecision(this.root, row.id, round, answer, () =>
+      this.mail.checkAnswer(this.root, this.session, this.host, row.id, row.revision),
+    )
+
+    try {
+      this.mail.resumeJob(row.id)
+      await this.launch(store, job.id)
+    } catch (error) {
+      store.failUnclaimed(job.id)
+      throw error
+    }
+  }
+
+  async open(ctx: ExtensionContext) {
+    let offset = 0
+    let row: Incoming | undefined
+
+    for (let page = 0; page < Math.ceil(1024 / pageSize); page++) {
+      const { rows, total } = this.mail.inbox(this.root, this.session, { offset, limit: pageSize })
+
+      if (!rows.length) {
+        ctx.ui.notify('No incoming project work.', 'info')
+        return
+      }
+
+      const choices = rows.map((r, i) => `${offset + i + 1}. ${this.summary(this.project(r))}`)
+      const next = 'More requests…'
+      const choice = await ctx.ui.select(
+        'Project inbox',
+        offset + rows.length < total ? [...choices, next] : choices,
+      )
+
+      if (choice !== next) {
+        row = rows[choices.indexOf(choice ?? '')]
+        break
+      }
+
+      offset += pageSize
+    }
+
+    if (!row) {
+      return
+    }
+
+    const view = this.project(row)
+    const { round } = view
+    const move = row.revision ? 'Move here' : 'Follow here'
+    const expand = this.expanded === row.id ? 'Collapse row' : 'Expand row'
+    const actions = row.here ? [expand] : [move]
+
+    if (row.here && view.question) {
+      actions.push('Answer question')
+    }
+
+    const choice = await ctx.ui.select(`${this.summary(view)}\n${this.detail(view)}`, actions)
+
+    if (!liveSession(this.ctx) || liveSession(ctx) !== this.session) {
+      return
+    }
+
+    if (!row.here && choice === move) {
+      this.mail.moveHere(this.root, this.session, this.host, row.id, row.revision)
+      this.expanded = row.id
+    } else if (row.here && choice === expand) {
+      this.expanded = this.expanded === row.id ? '' : row.id
+    } else if (row.here && choice === 'Answer question' && view.question && round !== undefined) {
+      const answer = await ctx.ui.input(view.question)
+
+      if (answer && liveSession(ctx) === this.session) {
+        await this.answer(row, round, answer)
+      }
+    }
+
+    this.render()
+  }
+}
+
+export function registerInbox(
+  pi: ExtensionAPI,
+  current: (ctx: ExtensionContext) => IncomingConversation,
+) {
+  const open = async (ctx: ExtensionContext) => {
+    try {
+      await current(ctx).open(ctx)
+    } catch (error) {
+      ctx.ui.notify(String(error), 'error')
+    }
+  }
+  const description =
+    'Open incoming project work, inspect progress, follow here or answer a decision'
+  pi.registerShortcut('alt+i', { description, handler: open })
+  pi.registerCommand('incoming', { description, handler: (_args, ctx) => open(ctx) })
+  pi.registerTool({
+    name: 'project_incoming',
+    label: 'Read incoming work followed here',
+    outputSchema: Type.Object({}, { additionalProperties: true }),
+    description:
+      'For questions about incoming work in this conversation, read its followed ' +
+      'requests and destination job receipts. Ask for inbox only for project-wide incoming work. ' +
+      'Pages contain at most 12 requests. Read-only; omit id to list.',
+    parameters: Type.Object(
+      {
+        id: Type.Optional(Type.String({ minLength: 36, maxLength: 36 })),
+        inbox: Type.Optional(Type.Boolean()),
+        offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 1023 })),
+      },
+      { additionalProperties: false },
+    ),
+    async execute(_id, { id, inbox, offset }, _signal, _update, ctx) {
+      return structuredResult(current(ctx).status(id, inbox, offset))
+    },
+  })
+}
