@@ -39,6 +39,7 @@ export function topicKeys(value: string) {
 }
 
 type Viewer = { session: string; topics: string; pid: number }
+type PendingBuild = { id: string; revision: number; host: string | null }
 type Interaction = { session: string; dest: string; brief: string }
 
 function topicScore(topics: string, keys: Set<string>) {
@@ -81,7 +82,35 @@ export class ConversationRoutes {
     private db: DatabaseSync,
     private now: () => number,
     private leaseMs: number,
-  ) {}
+  ) {
+    db.function('viewer_present', (pid) => Number(present(Number(pid))))
+  }
+
+  // Bind disposition to one live host even if two windows opened the same session file.
+  private readonly owner = `SELECT host FROM viewers v WHERE v.dest=r.dest AND v.session=f.session
+    AND v.beat>? AND v.beat<=? AND viewer_present(v.pid) ORDER BY host LIMIT 1`
+
+  pending(dest: string, session: string, id = '') {
+    const now = this.now()
+    return this.db
+      .prepare(
+        `SELECT r.id,f.revision,(${this.owner}) AS host FROM requests r
+        JOIN follows f ON f.request=r.id WHERE r.dest=? AND f.session=? AND r.state='pending'
+        AND (?='' OR r.id=?) ORDER BY r.rowid LIMIT 1024`,
+      )
+      .all(now - this.leaseMs, now, dest, session, id, id) as PendingBuild[]
+  }
+
+  releaseAbsent(dest: string) {
+    invariant(this.db.isTransaction, 'Fallback must serialize with disposition')
+    const now = this.now()
+    this.db
+      .prepare(
+        `UPDATE requests AS r SET state='admitted' WHERE dest=? AND state='pending'
+      AND NOT EXISTS(SELECT 1 FROM follows f WHERE f.request=r.id AND (${this.owner}) IS NOT NULL)`,
+      )
+      .run(dest, now - this.leaseMs, now)
+  }
 
   prior(id: string) {
     return this.db.prepare('SELECT prior FROM follows WHERE request=?').get(id)?.prior ?? ''
@@ -186,6 +215,8 @@ export class ConversationRoutes {
         )
         .run(id, prior, session, reason)
     }
+
+    return viewers.some((viewer) => viewer.session === session)
   }
 
   pulse(dest: string, session: string, host: string, topics: string) {

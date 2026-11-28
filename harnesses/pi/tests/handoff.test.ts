@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import test, { type TestContext } from 'node:test'
@@ -363,7 +363,8 @@ async function inspectCompleted(root: string, agentDir: string, job: Job) {
 async function coldSend(t: TestContext, blocked: boolean) {
   const { base, root } = await fixture()
   t.after(() => rm(base, { recursive: true, force: true }))
-  const agentDir = join(base, 'agent')
+  const installation = join(base, 'installation')
+  const agentDir = join(installation, 'agent')
   const source = join(base, 'source')
   await mkdir(source)
   const { wrapper } = await install(agentDir)
@@ -399,6 +400,10 @@ async function coldSend(t: TestContext, blocked: boolean) {
     mail.list().map((p) => p.presence),
     ['offline', 'offline'],
   )
+
+  // A host can reach the installation through an aliased parent, such as /var on macOS.
+  const alias = join(base, 'alias')
+  await symlink(installation, alias, 'dir')
   const shim = join(base, 'scripted-pih')
   const launches = join(base, 'launches')
   const log = join(base, 'launcher.log')
@@ -408,6 +413,7 @@ async function coldSend(t: TestContext, blocked: boolean) {
     [
       '#!/bin/sh',
       'set -eu',
+      `exec >${shellQuote(log)} 2>&1`,
       `echo launched >> ${shellQuote(launches)}`,
       'test -z "${HANDOFF_TEST_CREDENTIAL:-}"',
       'test -z "${NODE_OPTIONS:-}"',
@@ -415,7 +421,7 @@ async function coldSend(t: TestContext, blocked: boolean) {
       `test "$(pwd -P)" = ${shellQuote(await realpath(root))}`,
       `export NODE_OPTIONS=${shellQuote('--import=' + provider)}`,
       `export TMPDIR=${shellQuote(base)}`,
-      `exec ${shellQuote(wrapper)} "$@" >${shellQuote(log)} 2>&1`,
+      `exec ${shellQuote(wrapper)} "$@"`,
     ].join('\n'),
     { mode: 0o700 },
   )
@@ -425,7 +431,7 @@ async function coldSend(t: TestContext, blocked: boolean) {
         '--import',
         join(harnessRoot, 'node_modules/tsx/dist/loader.mjs'),
         join(harnessRoot, 'tests/handoff-sender.ts'),
-        agentDir,
+        join(alias, 'agent'),
         shim,
         key,
       ])
@@ -437,10 +443,10 @@ async function coldSend(t: TestContext, blocked: boolean) {
       await delay(25)
     }
 
-    assert.ok(
-      condition(),
-      JSON.stringify(mail.observe(source, build)) + ' ' + (await readFile(log, 'utf8')),
-    )
+    if (!condition()) {
+      const diagnostic = existsSync(log) ? await readFile(log, 'utf8') : 'Launcher did not run'
+      assert.fail(`${JSON.stringify(mail.observe(source, build))} ${diagnostic}`)
+    }
   }
   await waitFor(() => mail.observe(source, build).state === 'handling')
   assert.equal(mail.list()[0]?.presence, 'live')

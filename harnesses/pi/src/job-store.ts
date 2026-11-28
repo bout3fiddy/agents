@@ -531,10 +531,10 @@ export class JobStore {
   }
 
   /** Runners that died without finishing leave their job for the host, with its work kept. */
-  reconcile(now = Date.now()): Job[] {
+  reconcile(now = Date.now(), candidates = this.list({ open: true })): Job[] {
     const lost: Job[] = []
 
-    for (const job of this.list({ open: true })) {
+    for (const job of candidates) {
       const silent = now - (job.heartbeat ?? Date.parse(job.updatedAt)) > jobLimits.staleMs
 
       if (job.status === 'running' && silent && !(job.pid && processAlive(job.pid))) {
@@ -623,6 +623,20 @@ export function readJobRecords(root: string) {
     return {
       find(id: string, request: string) {
         const row = linked.get(id, request, root)
+        return row && toJob(row as Row)
+      },
+      candidates(session: string) {
+        const rows = db
+          .prepare(
+            `SELECT * FROM jobs WHERE root=? AND session=?
+          AND status IN ('running','queued','done') AND json_extract(spec,'$.mode')='implement'
+          ORDER BY (status='done'),number DESC LIMIT 12`,
+          )
+          .all(root, session) as Row[]
+        return rows.map(toJob)
+      },
+      observed(id: string) {
+        const row = db.prepare('SELECT * FROM jobs WHERE root=? AND id=?').get(root, id)
         return row && toJob(row as Row)
       },
       close: () => db.close(),

@@ -54,11 +54,32 @@ text(await tools.project_status({ id: 'REQUEST_UUID' }))
 
 ## Follow incoming work in the destination conversation
 
-A build still runs in its own destination session. The conversation following it shows a quiet row
-above the editor, for example **← catalog · j10 Validate ISBN · running**. You can keep typing. The
-row updates in place; progress does not send a chat message or wake the model. Ask **“How is that
-incoming build doing?”** for the jobs followed here, or ask about the project inbox for all incoming
-requests. Neither lookup starts a worker.
+If routing selects a live conversation, its row first says **pending**. No worker has started. When
+the orchestrator is idle, not compacting and has no queued messages, it receives **Incoming build
+request** with the brief and up to twelve implementation jobs from this exact checkout and
+conversation (active jobs first). This is a request to decide, not a progress notice. The host can:
+
+- **Follow** an existing job whose scope satisfies the brief. The row says **observing**. The
+  receiver reads the job record; it cannot steer, retry, answer for or repurpose that job. The peer
+  gets the job ID and recorded terminal status, local result commit and check statuses if present.
+  No extra worker starts. A shared word or a `jN` in the brief never adopts a job by itself.
+- **Report already done** by naming a completed eligible job. Its recorded outcome is the evidence;
+  an unsupported assertion of completion is not a reply.
+- **Clarify** scope, overlap or acceptance. The source gets a bounded question as a terminal
+  `failed` reply. To request changed work, send a new brief with a new key.
+- **Admit** new work. The usual separate destination session scopes the brief and may launch one
+  required-isolation job. Local trust, the foreground transcript and existing jobs do not transfer.
+
+Only the decision crosses from the orchestrator into the receiver, not free-form chat. Busy hosts
+keep their pending mail. If a wake is dropped or the model makes no choice, Pi retries with backoff
+(up to five offers); **Request disposition again** in `/incoming` re-enables offers. Pending builds
+are offered oldest first. Closing or losing the selected viewer releases undecided work to the
+background receiver. If both processes disappear, the idle originating session can wake a receiver;
+otherwise reopen pih at the destination. Once claimed, late viewers can inspect but not readmit it.
+
+As work proceeds the row updates above the editor, for example **← catalog · j10 Validate ISBN ·
+running**. Progress does not wake the model. Ask **“How is that incoming build doing?”** for the
+jobs followed here, or ask about the project inbox for all incoming requests.
 
 If catalog is following up on a request originally sent **from** this checkout, include that
 request's ID as `priorId` in `project_send`. Pi checks the retained request's source and destination
@@ -99,9 +120,10 @@ Pi's agent directory rather than relying on an API key exported by the sending s
    is executable and can run from the original destination checkout. A missing process or 30 seconds
    without a heartbeat expires its lease. Open pih there to restore a receiver. Check the provider,
    model, authentication and project instructions there if the destination could not finish a turn.
-3. For `job` with an offline receiver, reopen pih at the destination. It reconciles the existing job
-   and returns its recorded outcome, not a second execution. Use the returned job ID with the
-   destination's `job_status` to inspect failed checks or blockers. Resolve setup there normally.
+3. For `job` or `observing` with an offline receiver, reopen pih at the destination. It collects the
+   recorded outcome without a second execution. An observer cannot repair a stalled local job. Use
+   the returned job ID with the destination's `job_status` to inspect failed checks or blockers.
+   Resolve setup there normally.
 4. Interrupted deliveries are **not replayed**. Inspect destination jobs before deliberately issuing
    a new request with a new key. If a crash left a link without a committed job, the destination
    reports the missing record rather than starting another worker.

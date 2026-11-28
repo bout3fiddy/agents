@@ -5,6 +5,7 @@ import test from 'node:test'
 import { createHarness } from '../src/extension.ts'
 import { HandoffStore } from '../src/handoff-store.ts'
 import { jobStore, startScopedJob } from '../src/job-tools.ts'
+import { gate } from './whiteboard-support.ts'
 import { captureSession } from './session-support.ts'
 import { evidence, fixture } from './support.ts'
 import { runJob, type Launcher } from '../src/job-runner.ts'
@@ -88,7 +89,7 @@ test('a live destination sees a running job owned by a separate receiver', async
   }
 })
 
-test('linked conversation expands a decision; a redirect fences the old answer', async (t) => {
+test('linked build admission and fenced answer', { timeout: 20000 }, async (t) => {
   const { base, root } = await fixture()
   const checkout = await realpath(root)
   const agentDir = join(base, 'agent')
@@ -123,6 +124,8 @@ test('linked conversation expands a decision; a redirect fences the old answer',
     await rm(base, { recursive: true, force: true })
   })
   let observed = ''
+  const admitted = gate()
+  let offered = false
   const open = async (ui: Partial<ExtensionUIContext>) => {
     const host = await captureSession(
       checkout,
@@ -133,14 +136,40 @@ test('linked conversation expands a decision; a redirect fences the old answer',
             agentDir,
             handle: unexpected,
             launch,
-            tickMs: 60000,
+            tickMs: 25,
           },
         }),
       ],
       async (ctx) => {
-        const result = ctx.messages.findLast((entry) => entry.role === 'toolResult')
+        const result = ctx.messages.at(-1)
 
-        if (result) {
+        if (!offered && JSON.stringify(ctx.messages).includes('Incoming build request from')) {
+          if (result?.role === 'toolResult') {
+            offered = true
+            admitted.release()
+            return [{ type: 'text', text: 'Admitted for separate isolated execution.' }]
+          }
+
+          return [
+            {
+              type: 'toolCall',
+              name: 'codemode',
+              id: 'admit',
+              arguments: {
+                code: 'text(await tools.project_dispose({decision:{action:"admit"}}))',
+              },
+            },
+          ]
+        }
+
+        if (
+          result?.role === 'user' &&
+          JSON.stringify(result.content).includes('Before you stop:')
+        ) {
+          return [{ type: 'text', text: 'The requested lookup is complete.' }]
+        }
+
+        if (result?.role === 'toolResult') {
           observed = JSON.stringify(result.content)
           return [{ type: 'text', text: 'Read the current subscription.' }]
         }
@@ -228,6 +257,10 @@ test('linked conversation expands a decision; a redirect fences the old answer',
   const send = () =>
     mail.send(peer, 'remote', 'reader', 'build', 'build', 'Validate ISBN', unexpected, prior)
   const id = send()
+  assert.equal(mail.claim('reader', 'receiver'), undefined, 'linked host decides before dispatch')
+  await admitted.wait
+  await a.waitForIdle()
+  assert.equal(mail.observe(peer, id).state, 'admitted')
   assert.equal(mail.claim('reader', 'receiver')?.id, id)
   const question = 'Which ISBN edition should the validator accept?'
   const job = await startScopedJob(

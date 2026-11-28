@@ -1,13 +1,15 @@
 import { spawn } from 'node:child_process'
 import { dirname, isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { HandoffStore } from './handoff-store.ts'
+import { HandoffStore, type StartReceiver } from './handoff-store.ts'
 import { handleRequest, type HandleRequest } from './handoff-session.ts'
+import { outcome } from './handoff-disposition.ts'
+import { readJobRecords } from './job-store.ts'
 import { jobStore } from './job-tools.ts'
 import { capturePiHost } from './pi-host.ts'
 
-export function installedReceiver(agentDir: string, wrapper = capturePiHost().wrapper) {
-  return (cwd: string, token: string) => {
+export function installedReceiver(wrapper = capturePiHost().wrapper): StartReceiver {
+  return (cwd, token, agentDir) => {
     if (!wrapper || !isAbsolute(wrapper)) {
       throw new Error('No installed pih launcher')
     }
@@ -46,6 +48,7 @@ export function installedReceiver(agentDir: string, wrapper = capturePiHost().wr
 /** A tick never waits on a model. A foreground conversation can be busy while mail is served. */
 export class Receiver {
   private handling?: Promise<void>
+  private records: ReturnType<typeof readJobRecords>
   private readonly controller = new AbortController()
   constructor(
     readonly mail: HandoffStore,
@@ -60,20 +63,35 @@ export class Receiver {
       return false
     }
 
+    // An adopted job belongs to another execution. Never reconcile, fail or answer it here.
+    for (const item of this.mail.observations(this.name)) {
+      this.records ??= readJobRecords(this.root)
+      const job = this.records?.observed(item.job)
+
+      if (job?.status !== 'running' && job?.status !== 'queued') {
+        const result = outcome(job)
+        this.mail.settleObservation(item.id, result.state, result.reply)
+      }
+    }
+
     const jobs = this.mail.jobs(this.name)
 
     if (jobs.length) {
       const store = jobStore(this.root)
-      store.reconcile()
 
       let working = false
 
       for (const item of jobs) {
-        const job = store.find(item.job)
+        let job = store.find(item.job)
 
         if (!job || job.id !== item.job || job.root !== this.root || job.session !== item.id) {
           this.mail.finish(item.id, 'failed', 'Destination job record is missing; inspect locally.')
-        } else if (job.status === 'needs_attention' && job.result.question && !job.cancellation) {
+          continue
+        }
+
+        job = store.reconcile(Date.now(), [job])[0] ?? job
+
+        if (job.status === 'needs_attention' && job.result.question && !job.cancellation) {
 
           // A pending human decision does not settle the request or hold up the next handoff.
           this.mail.markWaiting(item.id)
@@ -130,15 +148,16 @@ export class Receiver {
     return !this.handling && this.mail.release(this.name, this.token, true)
   }
 
-  async close() {
+  async close(start?: StartReceiver) {
     this.controller.abort()
 
     try {
-      this.mail.release(this.name, this.token, false)
+      this.mail.release(this.name, this.token, false, start)
     } finally {
       try {
         await this.handling
       } finally {
+        this.records?.close()
         this.mail.close()
       }
     }

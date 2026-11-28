@@ -4,7 +4,8 @@ import { registerAutoReload } from './auto-reload.ts'
 import { registerDocumentTools } from './document-tools.ts'
 import { fileTools } from './file-tools.ts'
 import { registerGitHubRunWatch } from './github-run-watch.ts'
-import { registerHandoffs, type HandoffOptions } from './handoff-tools.ts'
+import { buildInstruction } from './handoff-disposition.ts'
+import { registerHandoffs, type BuildTurn, type HandoffOptions } from './handoff-tools.ts'
 import { directOnly, registerInspectionMode } from './inspection-mode.ts'
 import { inspectionTools } from './inspection.ts'
 import { registerJobs, type JobOptions } from './job-tools.ts'
@@ -52,13 +53,15 @@ function register(pi: ExtensionAPI, options: HarnessOptions): void {
   registerWorkers(pi, workerWindow)
   registerGitHubRunWatch(pi)
   registerWhiteboard(pi)
-  registerHandoffs(pi, options.handoffs)
+  const buildTurn: BuildTurn = {}
+  const decidingBuild = () => buildTurn.request !== undefined
+  registerHandoffs(pi, options.handoffs, buildTurn)
   const { consultations } = registerWorkshop(pi)
   registerWorkshopContext(pi)
   registerDocumentTools(pi)
   const runtime = runtimeVersion(pi)
   registerTiming(pi, runtime.current)
-  registerJobs(pi, options.jobs)
+  registerJobs(pi, options.jobs, decidingBuild)
   registerShellActivity(pi)
   registerActivityCaption(pi)
   const canLeaveSession = registerSteering(pi)
@@ -90,6 +93,10 @@ function register(pi: ExtensionAPI, options: HarnessOptions): void {
   })
 
   pi.on('before_agent_start', async (_event, ctx) => {
+    if (decidingBuild()) {
+      return { systemPrompt: buildInstruction }
+    }
+
     const [role, prompt] = await orchestratorPolicy
     pi.setActiveTools([...role.tools, ...activePaperTools()])
     return {

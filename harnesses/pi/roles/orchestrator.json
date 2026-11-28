@@ -19,6 +19,7 @@
     "project_send",
     "project_status",
     "project_incoming",
+    "project_dispose",
     "job_start",
     "job_status",
     "job_message",

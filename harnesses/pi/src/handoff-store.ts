@@ -18,6 +18,7 @@ import {
 } from './handoff-known.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { ConversationRoutes, routingSchema } from './handoff-routing.ts'
+import { resolveDisposition, type Disposition } from './handoff-disposition.ts'
 import { invariant } from './invariant.ts'
 import { gitWorktreeRoot } from './tiger-style.ts'
 import { installPath } from './pi-host.ts'
@@ -44,11 +45,20 @@ export type Request = {
   brief: string
   key: string
   token: string
-  state: 'queued' | 'handling' | 'job' | 'waiting' | 'done' | 'failed'
+  state:
+    | 'pending'
+    | 'admitted'
+    | 'observing'
+    | 'queued'
+    | 'handling'
+    | 'job'
+    | 'waiting'
+    | 'done'
+    | 'failed'
   reply: string
   job: string
 }
-export type StartReceiver = (root: string, token: string) => number
+export type StartReceiver = (root: string, token: string, agentDir: string) => number
 
 function projectName(p: Project) {
   return p.name.startsWith('~') ? suggestedName(p.root) : p.name
@@ -424,6 +434,27 @@ export class HandoffStore {
       .run(token, pid, ready, this.now(), p.name)
   }
 
+  private reserve(p: Project, start: StartReceiver) {
+    if (live(p, this.now())) {
+      return { token: p.token, failure: '' }
+    }
+
+    const token = randomUUID()
+    let pid: number
+
+    try {
+      pid = start(p.root, token, this.agentDir)
+    } catch {
+      return {
+        token,
+        failure: 'Launch failed. Check the installed pih wrapper and destination permissions.',
+      }
+    }
+
+    this.selectOwner(p, token, pid, 0)
+    return { token, failure: '' }
+  }
+
   /** Reserve a launch and enqueue in one transaction. No message field is an executable or path. */
   send(
     cwd: string,
@@ -486,43 +517,22 @@ export class HandoffStore {
 
       const origin = priorId ? this.conversations.origin(priorId, source, dest) : ''
       const id = randomUUID()
-      let token = p.token
-      let failure = ''
-
-      if (!live(p, this.now())) {
-        token = randomUUID()
-
-        let pid: number | undefined
-
-        try {
-          pid = start(p.root, token)
-        } catch {
-          failure = 'Launch failed. Check the installed pih wrapper and destination permissions.'
-        }
-
-        if (pid !== undefined) {
-          this.selectOwner(p, token, pid, 0)
-        }
-      }
 
       this.db
         .prepare(
           `INSERT INTO requests(id,source,session,key,dest,intent,brief,token,state,reply)
         VALUES(?,?,?,?,?,?,?,?,?,?)`,
         )
-        .run(
-          id,
-          source,
-          session,
-          key,
-          dest,
-          intent,
-          brief,
-          token,
-          failure ? 'failed' : 'queued',
-          failure,
-        )
-      this.conversations.assign(dest, source, id, brief, priorId, origin)
+        .run(id, source, session, key, dest, intent, brief, '', 'pending', '')
+      const selected = this.conversations.assign(dest, source, id, brief, priorId, origin)
+
+      if (intent !== 'build' || !selected) {
+        const { token, failure } = this.reserve(p, start)
+        this.db
+          .prepare('UPDATE requests SET token=?,state=?,reply=? WHERE id=?')
+          .run(token, failure ? 'failed' : 'queued', failure, id)
+      }
+
       return id
     })
   }
@@ -563,14 +573,23 @@ export class HandoffStore {
   }
 
   claim(dest: string, token: string) {
-    return this.db
-      .prepare(
-        `UPDATE requests SET state='handling' WHERE id=(SELECT id FROM requests
-      WHERE dest=? AND token=? AND state='queued' ORDER BY rowid LIMIT 1)
-      AND EXISTS(SELECT 1 FROM projects WHERE name=? AND token=? AND ready=1 AND pid=?)
-      RETURNING *`,
-      )
-      .get(dest, token, dest, token, process.pid) as Request | undefined
+    return this.atomic(() => {
+      const p = this.db.prepare('SELECT * FROM projects WHERE name=?').get(dest) as
+        Project | undefined
+
+      if (!p || p.token !== token || !p.ready || p.pid !== process.pid || !live(p, this.now())) {
+        return undefined
+      }
+
+      this.conversations.releaseAbsent(dest)
+      return this.db
+        .prepare(
+          `UPDATE requests SET state='handling',token=? WHERE id=(SELECT id
+        FROM requests WHERE dest=? AND ((token=? AND state='queued') OR state='admitted')
+        ORDER BY rowid LIMIT 1) RETURNING *`,
+        )
+        .get(token, dest, token) as Request | undefined
+    })
   }
 
   finish(id: string, state: 'done' | 'failed', reply: string) {
@@ -652,6 +671,55 @@ export class HandoffStore {
     }
   }
 
+  pending(root: string, session: string, due: (id: string) => boolean) {
+    const dest = this.destination(root)
+    const row = this.conversations.pending(dest, session).find((r) => r.host && due(r.id))
+
+    if (!row?.host) {
+      return undefined
+    }
+
+    const request = this.db
+      .prepare(
+        `SELECT r.brief,p.name,p.root FROM requests r
+      JOIN projects p ON p.name=r.source WHERE r.id=? AND r.state='pending'`,
+      )
+      .get(row.id)
+    return (
+      request && {
+        ...row,
+        host: row.host,
+        source: projectName(request as Project),
+        brief: String(request.brief),
+      }
+    )
+  }
+
+  disposeBuild(
+    root: string,
+    session: string,
+    host: string,
+    id: string,
+    revision: number,
+    decision: Disposition,
+  ) {
+    return this.atomic(() => {
+      const dest = this.destination(root)
+      this.conversations.requireViewer(dest, session, host)
+      const pending = this.conversations.pending(dest, session, id)[0]
+
+      if (!pending || pending.host !== host || pending.revision !== revision) {
+        throw new Error('Build is no longer pending for this conversation')
+      }
+
+      const result = resolveDisposition(root, session, decision)
+      this.db
+        .prepare('UPDATE requests SET state=?,job=?,reply=? WHERE id=?')
+        .run(result.state, result.job, result.reply, id)
+      return { state: result.state }
+    })
+  }
+
   moveHere(root: string, session: string, host: string, id: string, revision: number) {
     this.atomic(() => this.conversations.move(this.destination(root), session, host, id, revision))
   }
@@ -676,13 +744,25 @@ export class HandoffStore {
     this.db.prepare("UPDATE requests SET state='job' WHERE id=? AND state='waiting'").run(id)
   }
 
+  observations(dest: string) {
+    return this.db
+      .prepare("SELECT id,job FROM requests WHERE dest=? AND state='observing'")
+      .all(dest) as Pick<Request, 'id' | 'job'>[]
+  }
+
+  settleObservation(id: string, state: 'done' | 'failed', reply: string) {
+    this.db
+      .prepare("UPDATE requests SET state=?,reply=? WHERE id=? AND state='observing'")
+      .run(state, reply.slice(0, 4000), id)
+  }
+
   jobs(dest: string) {
     return this.db
       .prepare("SELECT id,job FROM requests WHERE dest=? AND state IN ('job','waiting')")
       .all(dest) as Pick<Request, 'id' | 'job'>[]
   }
 
-  release(name: string, token: string, onlyIdle: boolean) {
+  release(name: string, token: string, onlyIdle: boolean, start?: StartReceiver) {
     return this.atomic(() => {
       const p = this.db.prepare('SELECT * FROM projects WHERE name=?').get(name) as
         Project | undefined
@@ -696,7 +776,7 @@ export class HandoffStore {
         this.db
           .prepare(
             `SELECT 1 FROM requests WHERE dest=?
-        AND state IN ('queued','handling','job') LIMIT 1`,
+        AND state IN ('queued','handling','job','pending','admitted','observing') LIMIT 1`,
           )
           .get(p.name)
       ) {
@@ -705,6 +785,11 @@ export class HandoffStore {
 
       this.retire(p, 'Receiver stopped. Inspect destination jobs before a new send.')
       this.db.prepare("UPDATE projects SET token='',ready=0 WHERE name=?").run(p.name)
+
+      if (start) {
+        this.recoverDestination({ ...p, token: '', ready: 0 }, start)
+      }
+
       return true
     })
   }
@@ -732,7 +817,64 @@ export class HandoffStore {
     }
   }
 
-  recent(source: string, session: string) {
+  private recoverBuilds(source: string, session: string, start: StartReceiver) {
+    const routes = this.db
+      .prepare(
+        `SELECT DISTINCT p.* FROM projects p JOIN requests r
+      ON r.dest=p.name WHERE r.source=? AND r.session=?
+      AND r.state IN ('pending','admitted','observing')`,
+      )
+      .all(source, session) as Project[]
+
+    for (const route of routes) {
+      if (live(route, this.now())) {
+        continue
+      }
+
+      this.atomic(() => {
+        const p = this.db.prepare('SELECT * FROM projects WHERE name=?').get(route.name) as Project
+
+        if (!live(p, this.now())) {
+          this.recoverDestination(p, start)
+        }
+      })
+    }
+  }
+
+  private recoverDestination(p: Project, start: StartReceiver) {
+    invariant(this.db.isTransaction, 'Recovery must serialize with receiver election')
+    this.conversations.releaseAbsent(p.name)
+    const work = this.db
+      .prepare(
+        `SELECT 1 FROM requests WHERE dest=?
+          AND (state='admitted' OR (state='observing' AND reply=''
+            AND (token='' OR token<>?))) LIMIT 1`,
+      )
+      .get(p.name, p.token)
+
+    if (!work) {
+      return
+    }
+
+    const safe =
+      presence(p, this.now(), this.agentDir) === 'offline' &&
+      (!p.name.startsWith('~') || gitWorktreeRoot(p.root) === p.root)
+    const { token, failure } = safe
+      ? this.reserve(p, start)
+      : { token: '', failure: 'Destination checkout changed. Inspect locally.' }
+    this.db
+      .prepare(
+        `UPDATE requests SET token=?,reply=?,state=CASE
+          WHEN state='observing' THEN state WHEN ?<>'' THEN 'failed' ELSE 'queued' END
+          WHERE dest=? AND state IN ('admitted','observing')`,
+      )
+      .run(token, failure, failure, p.name)
+  }
+
+  recent(source: string, session: string, start?: StartReceiver) {
+    if (start) {
+      this.recoverBuilds(source, session, start)
+    }
 
     // Reconcile failed launches even if the destination died before its first heartbeat.
     const destinations = this.db
