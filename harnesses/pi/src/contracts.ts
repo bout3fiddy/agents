@@ -190,7 +190,10 @@ export type CommandResult = {
   truncated: boolean
   durationMs: number
 
-  /** How the process actually ran. */
+  /** The sandbox profile or launcher could not be started; the command did not run. */
+  sandboxStartFailed?: true
+
+  /** Runner used for this attempt. */
   runner?: 'sandbox' | 'host'
 }
 
@@ -218,14 +221,18 @@ export type Project = {
   execution?: ExecutionPolicy
 }
 
+export type VerificationBlocker = 'missing-required-check' | 'host-only-check' | 'sandbox-startup'
+
 export type Receipt = {
   scopedLintOutput?: string
   inheritedLintPaths?: string[]
   snapshot: string
   check: string
-  status: 'passed' | 'failed' | 'skipped' | 'unavailable'
   result: CommandResult
-}
+} & (
+  | { status: 'unavailable'; blocker: VerificationBlocker }
+  | { status: 'passed' | 'failed' | 'skipped'; blocker?: never }
+)
 
 export type WorkerRequest = {
   checkout?: { pinnedBase: string; head: string; clean: boolean }

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Dispatcher } from '../src/dispatch.ts'
 import { runJob } from '../src/job-runner.ts'
-import { JobStore, type JobSpec } from '../src/job-store.ts'
+import { jobDirectory, JobStore, type JobSpec } from '../src/job-store.ts'
 import { evidence } from './support.ts'
 
 const git = (root: string, ...args: string[]) =>
@@ -377,6 +377,95 @@ test('a stop retains the checkpoint; retry reads execution policy anew', async (
       process.env.PI_HARNESS_ISOLATION = saved
     }
   }
+})
+
+test('a missing test gate stops before dispatch without claiming a receipt', async (t) => {
+  const { root, store } = await project(t)
+  await writeFile(join(root, '.pi/harness.json'), '{"checks":[]}\n')
+  const job = store.create({ root, session: 'peer', spec: spec({ isolation: 'required' }) })
+  const blocked = await runJob(store, job.id, async () => assert.fail('Unexpected dispatch'))
+  assert.equal(blocked?.status, 'needs_attention')
+  assert.equal(blocked.result.hostActions?.[0]?.capability, 'missing-required-check')
+  assert.match(blocked.summary!, /required test/)
+  assert.equal(blocked.result.checks, undefined)
+})
+
+test('host-only peer gates retain refusals, not a missing-check or delivery', async (t) => {
+  const { base, root, store } = await project(t)
+  const adapter = join(root, '.pi/harness.json')
+  const { checks } = JSON.parse(await readFile(adapter, 'utf8'))
+  const marker = join(base, 'host-ran')
+  const host = {
+    ...checks[0],
+    runner: 'host',
+    argv: ['node', '-e', `require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`],
+  }
+  const ids = ['repository-verify', 'handoff-real-provider']
+  await writeFile(adapter, JSON.stringify({ checks: ids.map((id) => ({ ...host, id })) }))
+  const job = store.create({ root, session: 'peer', spec: spec({ isolation: 'required' }) })
+  const blocked = await runJob(
+    store,
+    job.id,
+    writes({ 'src/value.js': 'export const value = 1\n' }),
+  )
+  assert.equal(blocked?.status, 'needs_attention')
+  assert.equal(blocked.round, 1)
+  assert.ok(blocked.wip && !blocked.head)
+  assert.match(blocked.summary!, /host-only-check/)
+  assert.match(blocked.summary!, /equivalent.*isolat/)
+  const receipts = JSON.parse(
+    await readFile(join(jobDirectory(store, job.id), 'receipts.json'), 'utf8'),
+  )
+
+  for (const id of ids) {
+    const receipt = receipts.find((entry: { check: string }) => entry.check === id)
+    assert.equal(receipt.blocker, 'host-only-check')
+    assert.equal(receipt.result.runner, undefined)
+    assert.ok(blocked.summary!.includes(receipt.snapshot))
+    assert.ok(blocked.result.checks?.some((c) => c.check === id && c.status === 'unavailable'))
+  }
+
+  assert.equal(await readFile(join(root, 'src/value.js'), 'utf8'), 'export const value = 0\n')
+  await assert.rejects(readFile(marker), { code: 'ENOENT' })
+})
+
+test('separately authorized local work verifies its own bytes, not the peer WIP', async (t) => {
+  const { root, store } = await project(t)
+  const adapter = join(root, '.pi/harness.json')
+  const { checks } = JSON.parse(await readFile(adapter, 'utf8'))
+  checks[0].runner = 'host'
+  checks[0].argv = [
+    'node',
+    '-e',
+    "process.exit(require('fs').readFileSync('src/value.js','utf8').includes('= 2') ? 0 : 1)",
+  ]
+  await writeFile(adapter, JSON.stringify({ checks }, null, 2) + '\n')
+  const peer = store.create({ root, session: 'peer', spec: spec({ isolation: 'required' }) })
+  const blocked = await runJob(
+    store,
+    peer.id,
+    writes({ 'src/value.js': 'export const value = 1\n' }),
+  )
+  assert.equal(blocked?.status, 'needs_attention')
+  assert.match(blocked.summary!, /host-only-check/)
+
+  // This is a distinct local request, not a retry, and uses no peer task, patch or result ref.
+  const local = store.create({ root, session: 'local', spec: spec({ task: 'Set value to 2.' }) })
+  const done = await runJob(store, local.id, async (request) => {
+    assert.equal(
+      await readFile(join(request.workspace, 'src/value.js'), 'utf8'),
+      'export const value = 0\n',
+    )
+    return writes({ 'src/value.js': 'export const value = 2\n' })(request)
+  })
+  assert.equal(done?.status, 'done', done?.error)
+  assert.deepEqual(
+    done.result.checks?.map((c) => c.status),
+    ['passed', 'passed'],
+  )
+  assert.equal(await readFile(join(root, 'src/value.js'), 'utf8'), 'export const value = 2\n')
+  assert.equal(store.get(peer.id).status, 'needs_attention')
+  assert.notEqual(done.head, blocked.wip)
 })
 
 test('required isolation reaches the worker whatever the project trusts', async (t) => {

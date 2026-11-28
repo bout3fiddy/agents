@@ -19,6 +19,7 @@ import {
   benchmarkRunner,
   checkRunner,
   effectiveExecution,
+  isolationUnavailable,
   prepareDependencies,
   resolveExecution,
   type ExecutionPolicy,
@@ -373,13 +374,13 @@ async function projectReceipt(
       snapshot,
       check: check.id,
       status: 'unavailable',
+      blocker: 'host-only-check',
       result: {
         argv: check.argv,
         exitCode: null,
         output:
           `Check ${check.id} declares runner=host, but the host requires isolation ` +
-          `(${context.execution.reason}). It was not run. The user can lift the requirement ` +
-          'or the project can make the check sandbox-compatible.',
+          `(${context.execution.reason}). It was not run.`,
         timedOut: false,
         aborted: false,
         truncated: false,
@@ -389,10 +390,26 @@ async function projectReceipt(
   }
 
   const { result } = await runCheck(context, check, runner)
-  return { snapshot, check: check.id, status: checkStatus(result, true), result }
+  return executedReceipt(snapshot, check.id, result, true)
 }
 
-function checkStatus(result: Receipt['result'], tests: boolean): Receipt['status'] {
+export function executedReceipt(
+  snapshot: string,
+  check: string,
+  result: Receipt['result'],
+  tests: boolean,
+): Receipt {
+  if (result.runner === 'sandbox' && isolationUnavailable(result)) {
+    return { snapshot, check, status: 'unavailable', blocker: 'sandbox-startup', result }
+  }
+
+  return { snapshot, check, status: checkStatus(result, tests), result }
+}
+
+function checkStatus(
+  result: Receipt['result'],
+  tests: boolean,
+): Exclude<Receipt['status'], 'unavailable'> {
   if (result.exitCode !== 0 || result.timedOut || result.aborted || result.truncated) {
     return 'failed'
   }
@@ -457,11 +474,11 @@ export async function verifyProject(
       await atomicJson(join(run.probe, manifest), retained)
       return [...run.argv, '--retained-markdown', manifest]
     })
-    let status = checkStatus(result, false)
+    const receipt = executedReceipt(hash, lint.id, result, false)
     let attribution: Awaited<ReturnType<typeof attributeLintFindings>> | undefined
 
     if (
-      status === 'failed' &&
+      receipt.status === 'failed' &&
       baseline &&
       result.exitCode === 1 &&
       !result.timedOut &&
@@ -469,30 +486,29 @@ export async function verifyProject(
       !result.truncated
     ) {
       attribution = await attributeLintFindings(result.output, probeRoot, files, baseline, signal)
-      status = attribution.blocking ? 'failed' : 'passed'
+      receipt.status = attribution.blocking ? 'failed' : 'passed'
     }
 
     receipts.unshift({
-      snapshot: hash,
-      check: lint.id,
-      status,
-      result,
+      ...receipt,
       ...(attribution?.inheritedLintPaths && {
         inheritedLintPaths: attribution.inheritedLintPaths,
       }),
       ...(attribution?.scopedLintOutput && { scopedLintOutput: attribution.scopedLintOutput }),
     })
-    open = status === 'passed'
+    open = receipt.status === 'passed'
   }
 
   for (const check of checks.filter((item) => item.runner === 'host')) {
-    if (!open) {
+
+    // A refusal records policy, not an execution. Report all refusals even if lint failed.
+    if (!open && checkRunner(execution, check.runner) !== 'refused') {
       break
     }
 
     const receipt = await projectReceipt(context, check, hash)
     receipts.push(receipt)
-    open = receipt.status === 'passed' || !check.required
+    open &&= receipt.status === 'passed' || !check.required
   }
 
   for (const kind of ['test', ...(database ? ['database'] : [])]) {
@@ -501,6 +517,7 @@ export async function verifyProject(
         snapshot: hash,
         check: `required-${kind}`,
         status: 'unavailable',
+        blocker: 'missing-required-check',
         result: {
           argv: [],
           exitCode: null,
@@ -536,8 +553,13 @@ export async function benchmarkReceipts(
     const { result } = await runCheck(context, check, benchmarkRunner(execution))
 
     // A benchmark that skipped cases measured nothing, so it fails rather than reporting a skip.
-    const status = checkStatus(result, true) === 'passed' ? 'passed' : 'failed'
-    receipts.push({ snapshot, check: check.id, status, result })
+    const receipt = executedReceipt(snapshot, check.id, result, true)
+
+    if (receipt.status === 'skipped') {
+      receipt.status = 'failed'
+    }
+
+    receipts.push(receipt)
   }
 
   if (!project.checks.some((check) => check.kind === 'benchmark' && check.required)) {
@@ -545,6 +567,7 @@ export async function benchmarkReceipts(
       snapshot,
       check: 'required-benchmark',
       status: 'unavailable',
+      blocker: 'missing-required-check',
       result: {
         argv: [],
         exitCode: null,

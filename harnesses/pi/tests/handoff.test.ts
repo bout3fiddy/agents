@@ -13,7 +13,8 @@ import { Receiver } from '../src/handoff-receiver.ts'
 import { jobStore, startScopedJob } from '../src/job-tools.ts'
 import { shellQuote } from '../src/pi-host.ts'
 import { harnessRoot } from '../src/project.ts'
-import { fixture } from './support.ts'
+import { evidence, fixture } from './support.ts'
+import { runJob } from '../src/job-runner.ts'
 import { captureSession } from './session-support.ts'
 import { createHarness } from '../src/extension.ts'
 import { jobDirectory, type Job } from '../src/job-store.ts'
@@ -241,7 +242,8 @@ test('seeded owner turnover never claims an admitted request twice', async (t) =
 })
 
 test('a replacement receiver collects the job without replaying the turn', async (t) => {
-  const { base, root } = await fixture()
+  const { base, root: path } = await fixture()
+  const root = await realpath(path)
   t.after(() => rm(base, { recursive: true, force: true }))
   const agent = join(base, 'agent')
   const source = join(base, 'source')
@@ -255,6 +257,11 @@ test('a replacement receiver collects the job without replaying the turn', async
     throw new Error('Unexpected launch')
   })
   assert.equal(mail.claim('d', 'first')?.id, id)
+  const adapter = join(root, '.pi/harness.json')
+  const { checks } = JSON.parse(await readFile(adapter, 'utf8'))
+  checks[0].id = 'repository-verify'
+  checks[0].runner = 'host'
+  await writeFile(adapter, JSON.stringify({ checks }))
   const job = await startScopedJob(
     {
       title: 'Set',
@@ -268,13 +275,14 @@ test('a replacement receiver collects the job without replaying the turn', async
     id,
     'test/test',
     async (store, jobId) => {
-      assert.ok(store.claim(jobId, process.pid))
+      await runJob(store, jobId, (request) => evidence(request))
     },
     (created) => mail.attach(id, created.id),
   )
   mail.close()
   now += leaseMs
-  jobStore(root).finish(job.id, 'needs_attention', { error: 'Stopped by fixture.' })
+  const stopped = jobStore(root).get(job.id)
+  assert.equal(stopped.status, 'needs_attention')
   const next = HandoffStore.open(agent, false, () => now)!
   const replacement = new Receiver(next, root, 'd', 'next', async () =>
     assert.fail('Replayed a turn'),
@@ -283,7 +291,11 @@ test('a replacement receiver collects the job without replaying the turn', async
   try {
     assert.equal(next.observe(source, id).state, 'job')
     assert.ok(replacement.tick(false))
-    assert.match(next.observe(source, id).reply!, /Stopped by fixture/)
+    const reply = next.observe(source, id)
+    assert.equal(reply.state, 'failed')
+    assert.match(reply.reply!, /host-only-check: repository-verify/)
+    assert.match(reply.reply!, /Recorded checks: .*repository-verify: unavailable/)
+    await inspectCompleted(root, agent, stopped)
     assert.deepEqual(
       next.recent('s', 'source-session').map((row) => row.id),
       [id],
@@ -308,8 +320,12 @@ async function inspectCompleted(root: string, agentDir: string, job: Job) {
       mode: 'tui',
       uiContext: {
         ...session.extensionRunner.getUIContext(),
+        notify: (message) => {
+          detail = message
+        },
         select: async (title, choices) => {
           if (title === 'Project inbox') {
+            detail = choices.join('\n')
             return choices.find((choice) => choice.includes(`j${job.number} `))
           }
 
@@ -323,7 +339,7 @@ async function inspectCompleted(root: string, agentDir: string, job: Job) {
     assert.ok(detail.includes(job.summary!), detail)
     assert.match(detail, /Merge and installation not established/)
 
-    if (job.status === 'done') {
+    if (job.result.checks?.length) {
       const directory = jobDirectory(jobStore(root), job.id)
       const receipts = JSON.parse(await readFile(join(directory, 'receipts.json'), 'utf8'))
       assert.ok(receipts.length > 0)
@@ -331,8 +347,12 @@ async function inspectCompleted(root: string, agentDir: string, job: Job) {
       for (const receipt of receipts) {
         assert.ok(detail.includes(`${receipt.check}: ${receipt.status}`), detail)
       }
+    }
 
+    if (job.status === 'done') {
       assert.ok(job.head && detail.includes(job.head), detail)
+    } else if (job.wip && !job.head) {
+      assert.ok(detail.includes(`Retained work (not delivered): ${job.wip}`), detail)
     }
   } finally {
     await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
