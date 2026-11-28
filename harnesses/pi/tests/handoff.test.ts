@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { install } from '../scripts/install.ts'
-import { HandoffStore, leaseMs, type Intent } from '../src/handoff-store.ts'
+import { HandoffStore, identity, leaseMs, type Intent } from '../src/handoff-store.ts'
 import { Receiver } from '../src/handoff-receiver.ts'
 import { jobStore, startScopedJob } from '../src/job-tools.ts'
 import { shellQuote } from '../src/pi-host.ts'
@@ -88,6 +88,66 @@ test('private admission, dead owners, conflicting keys and side-effect-free prob
   assert.throws(() => send('again'), /enrolled/)
   await chmod(join(agent, 'handoffs-v1'), 0o755)
   assert.throws(() => HandoffStore.open(agent), /private/)
+})
+
+test('conflicting aliases and stale confirmations never redirect mail', async (t) => {
+  const { base, root } = await fixture()
+  t.after(() => rm(base, { recursive: true, force: true }))
+  const mail = HandoffStore.open(join(base, 'agent'), true)!
+  t.after(() => mail.close())
+  mail.enroll(root, 'source')
+  const first = join(base, 'one', 'catalog')
+  const second = join(base, 'two', 'catalog')
+
+  await mkdir(first, { recursive: true })
+  await mkdir(second, { recursive: true })
+  const expected = await realpath(first)
+  mail.enroll(first, 'catalog')
+  mail.enroll(first, 'catalog')
+  assert.throws(() => mail.enroll(second, 'catalog'), /belongs to another/)
+  mail.enroll(second, 'other')
+  let launches = 0
+  const send = (destination: string) =>
+    mail.send(root, 'session', destination, 'k', 'discuss', 'What is an ISBN?', (cwd) => {
+      launches++
+      assert.equal(cwd, expected)
+      return process.pid
+    })
+  assert.throws(() => send(first), /enrolled/)
+  assert.throws(() => mail.enroll(first, 'source'), /belongs to another/)
+  assert.equal(launches, 0)
+  const id = send('catalog')
+  assert.equal(send('catalog'), id)
+  assert.equal(launches, 1)
+  assert.equal(mail.observe(root, id).destination, 'catalog')
+  assert.equal(mail.observe(root, id).state, 'queued')
+  const canonical = await realpath(second)
+  const confirmed = identity(canonical)
+  await rename(second, second + '-old')
+  await mkdir(second)
+  assert.throws(
+    () => mail.enroll(canonical, 'replacement', confirmed),
+    /changed during confirmation/,
+  )
+  assert.equal(mail.list().find((p) => p.root === canonical)?.presence, 'stale')
+})
+
+test('full project registry preserves existing enrollments and rejects new ones', async (t) => {
+  const { base, root } = await fixture()
+  t.after(() => rm(base, { recursive: true, force: true }))
+  const mail = HandoffStore.open(join(base, 'agent'), true)!
+  t.after(() => mail.close())
+
+  for (let i = 0; i < 128; i++) {
+    const path = join(base, `checkout-${i}`)
+    await mkdir(path)
+    mail.enroll(path, `checkout-${i}`)
+  }
+
+  mail.enroll(join(base, 'checkout-0'), 'checkout-0')
+  assert.throws(() => mail.enroll(root, 'overflow'), /capacity/)
+  assert.equal(mail.list().length, 128)
+  assert.equal(mail.local(root), undefined)
 })
 
 test('full admission still returns existing IDs and never launches for overflow', async (t) => {

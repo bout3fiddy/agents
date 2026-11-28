@@ -1,19 +1,21 @@
 # Ask another local project
 
-**Enroll from your shell**, once in each exact checkout you want to connect. Use the installed `pih`
-launcher (`~/.pi/agent/bin/pi-harness` on a default install). For example:
+Ask **“Which projects are connected?”** in the installed interactive `pih`. Discovery lists the
+installation’s handoff aliases and receiver presence, even before this checkout is connected. A new
+installation starts with an empty list. Opening a checkout does not publish it.
 
-```sh
-(cd ~/work/app && pih project-enroll app)
-(cd ~/work/catalog && pih project-enroll catalog)
-cd ~/work/app && pih
-```
+To connect a pair, stay in the originating editor:
 
-Use a unique lowercase alias (letters, digits and hyphens; begin with a letter). An open pih picks
-up enrollment on its next tick. Enroll the checkout, not its parent directory. Worktrees have
-separate addresses. Enrollment permits local handoffs between the enrolled projects; it **does not
-change execution trust**. Neither a peer message nor a worker can supply an enrollment or choose a
-directory, executable or environment for a request.
+1. Enter **`/projects`**, choose **Connect this checkout**, and accept or edit the suggested alias.
+   Confirm the alias and canonical directory.
+2. Enter **`/projects`** again and choose **Connect another checkout**. Select a suggested directory
+   or enter an absolute path. Review the alias and canonical directory before confirming.
+3. Ask **“Ask catalog how it represents an ISBN.”** Use the alias you confirmed. No restart or
+   running catalog session is needed.
+
+Cancel before confirmation to make no change. Connecting sends no request and does not change job
+execution trust. Suggested paths come from local execution settings, not a disk scan; a suggestion
+alone never makes a checkout reachable. The existing `pih project-enroll ALIAS` remains supported.
 
 ## Send and receive
 
@@ -64,8 +66,9 @@ model, never either interactive transcript. A cold launch does not inherit the s
 HOME, Git overrides, PATH, Node options or working directory. Configure the model and its login in
 Pi's agent directory rather than relying on an API key exported by the sending shell.
 
-1. For an unknown alias, check the spelling and run pih from an enrolled root in the same
-   installation. If the enrolled directory was replaced, do not redirect its mail to the new tree.
+1. For an unknown name, check the known checkouts in the same installation. A disconnected source
+   can still list destinations. `stale` means a directory disappeared or changed identity;
+   `unavailable` or a discovery error is not an empty list. Never redirect stale mail to a new tree.
 2. For a failed launch or `starting` that becomes `interrupted`, verify that the installed wrapper
    is executable and can run from the original destination checkout. A missing process or 30 seconds
    without a heartbeat expires its lease. Open pih there to restore a receiver. Check the provider,
@@ -82,4 +85,4 @@ that directory user-owned and private. The limits are 128 projects, 1,024 retain
 characters per brief and 4,000 per reply. Full capacity rejects new records. After collecting a
 terminal result, run `pih project-forget REQUEST_UUID` in its source checkout to remove the record
 **and its key**. To remove an enrollment, collect and forget its requests at their sources, then run
-`pih project-leave ALIAS` in the enrolled checkout. Job history stays in the destination job store.
+`pih project-leave ALIAS` there. Job history stays in the destination job store.

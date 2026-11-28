@@ -2,19 +2,19 @@ import { randomUUID } from 'node:crypto'
 import {
   closeSync,
   constants,
-  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
   realpathSync,
   statSync,
 } from 'node:fs'
-import { dirname, join, relative, isAbsolute, sep } from 'node:path'
+import { basename, dirname, join, relative, isAbsolute, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { invariant } from './invariant.ts'
 import { installPath } from './pi-host.ts'
 
 export const leaseMs = 30_000
+const projectLimit = 128
 const namePattern = /^[a-z][a-z0-9-]{0,39}$/
 export type Intent = 'discuss' | 'build'
 type Project = {
@@ -46,14 +46,38 @@ function contains(parent: string, path: string) {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
-function identity(root: string) {
+class CheckoutChanged extends Error {}
+
+export function identity(root: string) {
   const stat = statSync(root, { bigint: true })
 
   if (!stat.isDirectory() || realpathSync(root) !== root) {
-    throw new Error('Checkout root changed')
+    throw new CheckoutChanged('Checkout root changed')
   }
 
   return `${stat.dev}:${stat.ino}`
+}
+
+export function suggestedName(root: string) {
+  const slug = basename(root)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  return (/^[a-z]/.test(slug) ? slug : `project-${slug || 'root'}`).slice(0, 40)
+}
+
+function presence(p: Project, now: number) {
+  try {
+    if (identity(p.root) !== p.identity) {
+      return 'stale'
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    const stale = code === 'ENOENT' || code === 'ENOTDIR' || error instanceof CheckoutChanged
+    return stale ? 'stale' : 'unavailable'
+  }
+
+  return live(p, now) ? (p.ready ? 'live' : 'starting') : 'offline'
 }
 
 function live(p: Project, now: number) {
@@ -87,19 +111,37 @@ export class HandoffStore {
     private now: () => number,
   ) {}
 
+  static discover(cwd: string, agent = dirname(installPath())) {
+    const mail = this.connect(agent, 'read', Date.now)
+
+    try {
+      const projects = mail?.list() ?? []
+      const root = realpathSync(cwd)
+      const source = projects.find((p) => p.root === root)
+      return { source: source?.name ?? null, projects }
+    } finally {
+      mail?.close()
+    }
+  }
+
   static open(agent = dirname(installPath()), create = false, now = Date.now) {
+    return this.connect(agent, create ? 'create' : 'existing', now)
+  }
+
+  private static connect(agent: string, mode: 'read' | 'existing' | 'create', now: () => number) {
+    const create = mode === 'create'
     const dir = join(agent, 'handoffs-v1')
     const path = join(dir, 'mail.sqlite')
-
-    if (!create && !existsSync(path)) {
-      return undefined
-    }
 
     if (create) {
       mkdirSync(dir, { recursive: true, mode: 0o700 })
     }
 
-    const metadata = lstatSync(dir)
+    const metadata = lstatSync(dir, { throwIfNoEntry: false })
+
+    if (!metadata) {
+      return undefined
+    }
 
     if (!metadata.isDirectory() || metadata.uid !== process.getuid?.() || metadata.mode & 0o077) {
       throw new Error('Handoff directory must be private and owned by the user')
@@ -109,22 +151,27 @@ export class HandoffStore {
       closeSync(openSync(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600))
     }
 
-    const file = lstatSync(path)
+    const file = lstatSync(path, { throwIfNoEntry: false })
+
+    if (!file) {
+      return undefined
+    }
 
     if (!file.isFile() || file.nlink !== 1 || file.uid !== metadata.uid || file.mode & 0o077) {
       throw new Error('Unsafe handoff database')
     }
 
-    const db = new DatabaseSync(path)
-    db.exec('PRAGMA busy_timeout = 2000')
+    const db = new DatabaseSync(path, { readOnly: mode === 'read' })
 
-    if (!create && !db.prepare("SELECT 1 FROM sqlite_master WHERE name='projects'").get()) {
-      db.close()
-      return undefined
-    }
+    try {
+      db.exec('PRAGMA busy_timeout = 2000')
 
-    if (create) {
-      db.exec(`
+      if (!create && !db.prepare("SELECT 1 FROM sqlite_master WHERE name='projects'").get()) {
+        throw new Error('Handoff registry is not initialized')
+      }
+
+      if (create) {
+        db.exec(`
       CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, root TEXT UNIQUE NOT NULL,
         identity TEXT NOT NULL, token TEXT DEFAULT '', pid INTEGER DEFAULT 0,
         beat INTEGER DEFAULT 0, ready INTEGER DEFAULT 0);
@@ -134,9 +181,13 @@ export class HandoffStore {
         job TEXT NOT NULL DEFAULT '', reply TEXT NOT NULL DEFAULT '', notified INTEGER DEFAULT 0,
         UNIQUE(source,key));
     `)
-    }
+      }
 
-    return new HandoffStore(db, realpathSync(agent), now)
+      return new HandoffStore(db, realpathSync(agent), now)
+    } catch (error) {
+      db.close()
+      throw error
+    }
   }
 
   close() {
@@ -156,24 +207,41 @@ export class HandoffStore {
     }
   }
 
-  enroll(root: string, name: string) {
+  enroll(root: string, name: string, expectedIdentity?: string) {
     if (!namePattern.test(name)) {
       throw new Error('Use a short lowercase project name')
     }
 
-    root = realpathSync(root)
+    root = expectedIdentity ? root : realpathSync(root)
 
     if (contains(root, this.agentDir) || contains(this.agentDir, root)) {
       throw new Error('A project must be separate from the private agent directory')
     }
 
-    const fingerprint = identity(root)
     this.atomic(() => {
-      if (this.local(root)?.name === name) {
+      const fingerprint = identity(root)
+
+      if (expectedIdentity && expectedIdentity !== fingerprint) {
+        throw new Error('Checkout changed during confirmation')
+      }
+
+      const existing = this.local(root)
+
+      if (existing?.name === name) {
         return
       }
 
-      if (this.list().length >= 128) {
+      const routes = this.routes()
+
+      if (routes.some((p) => p.name === name)) {
+        throw new Error('That alias belongs to another checkout')
+      }
+
+      if (existing) {
+        throw new Error(`Checkout already connected as ${existing.name}`)
+      }
+
+      if (routes.length >= projectLimit) {
         throw new Error('Project capacity reached')
       }
 
@@ -183,19 +251,25 @@ export class HandoffStore {
     })
   }
 
+  private hasRequests(name: string) {
+    return this.db
+      .prepare('SELECT 1 FROM requests WHERE source=? OR dest=? LIMIT 1')
+      .get(name, name)
+  }
+
   leave(root: string, name: string) {
     this.atomic(() => {
-      if (this.local(root)?.name !== name) {
+      const p = this.local(root)
+
+      if (!p || p.name !== name) {
         throw new Error('Alias does not match this checkout')
       }
 
-      if (
-        this.db.prepare('SELECT 1 FROM requests WHERE source=? OR dest=? LIMIT 1').get(name, name)
-      ) {
+      if (this.hasRequests(p.name)) {
         throw new Error('Collect and forget retained requests at their sources before leaving')
       }
 
-      this.db.prepare('DELETE FROM projects WHERE name=?').run(name)
+      this.db.prepare('DELETE FROM projects WHERE name=?').run(p.name)
     })
   }
 
@@ -211,11 +285,23 @@ export class HandoffStore {
     return p
   }
 
+  private routes() {
+    const rows = this.db
+      .prepare('SELECT * FROM projects ORDER BY name LIMIT ?')
+      .all(projectLimit + 1) as Project[]
+
+    if (rows.length > projectLimit) {
+      throw new Error('Invalid handoff registry: project capacity exceeded')
+    }
+
+    return rows
+  }
+
   list() {
-    const rows = this.db.prepare('SELECT * FROM projects ORDER BY name').all() as Project[]
-    return rows.map((p) => ({
+    return this.routes().map((p) => ({
       name: p.name,
-      presence: live(p, this.now()) ? (p.ready ? 'live' : 'starting') : 'offline',
+      root: p.root,
+      presence: presence(p, this.now()),
     }))
   }
 

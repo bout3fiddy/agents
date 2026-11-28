@@ -47,6 +47,30 @@ test('jobs resolve by short label, number or UUID prefix', async (t) => {
   assert.equal(jobView(job).id, 'j1')
 })
 
+test('numeric UUID prefixes resolve only when unique and not a job number', async (t) => {
+  const { base, jobs } = await store(t)
+  const first = jobs.create({ root: base, session: 's1', spec })
+  const second = jobs.create({ root: base, session: 's1', spec })
+  const id = '68865097-aaaa-4000-8000-000000000001'
+  const sibling = '68865098-bbbb-4000-8000-000000000002'
+  const db = new DatabaseSync(join(jobs.directory, 'jobs.db'))
+
+  try {
+    const replace = db.prepare('UPDATE jobs SET id = ? WHERE id = ?')
+    replace.run(id, first.id)
+    replace.run(sibling, second.id)
+    assert.equal(jobs.get('68865097').id, id)
+    assert.equal(jobs.find('688650'), undefined)
+    assert.equal(jobs.find('j68865097'), undefined)
+    db.prepare('UPDATE jobs SET number = ? WHERE id = ?').run(68865097, sibling)
+    assert.equal(jobs.get('68865097').id, sibling)
+    assert.equal(jobs.get('j68865097').id, sibling)
+    assert.equal(jobs.get(id).id, id)
+  } finally {
+    db.close()
+  }
+})
+
 test('only one runner claims a job, and a finished job always has an event', async (t) => {
   const { base, jobs } = await store(t)
   const job = jobs.create({ root: base, session: 's1', spec })

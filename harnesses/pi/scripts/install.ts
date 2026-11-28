@@ -77,6 +77,7 @@ export async function install(agentDir = join(homedir(), '.pi', 'agent'), binDir
       'Run product documentation, implementation, tests and repairs as jobs.',
       'Read applicable repository AGENTS.md files through project_read.',
       'Start a job with job_start for every product change; outcomes arrive on their own.',
+      'Use /projects in pih to connect both checkouts, then ask for a handoff by project alias.',
       '',
     ].join('\n'),
   )

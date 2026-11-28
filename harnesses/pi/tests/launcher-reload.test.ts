@@ -20,6 +20,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 import { install } from '../scripts/install.ts'
 import { harnessRoot } from '../src/project.ts'
+import { HandoffStore } from '../src/handoff-store.ts'
 
 // Real interactive startup and shutdown over pipes with a private terminal and network fixture.
 const terminal =
@@ -48,6 +49,7 @@ test('installed Pi reloads new tools under the active role policy', async (t) =>
     'pi.on("session_start", (e,ctx)=>writeFileSync(' +
     JSON.stringify(receipt) +
     ',JSON.stringify({reason:e.reason, registered:pi.getAllTools().map(x=>x.name),' +
+    'commands:pi.getCommands().map(x=>x.name),' +
     'model:ctx.model?.id,thinking:pi.getThinkingLevel(),active:pi.getActiveTools()})))}'
   await writeFile(probe, source(1))
   const chosen = 'openai-codex/gpt-6.1-sol'
@@ -87,6 +89,9 @@ test('installed Pi reloads new tools under the active role policy', async (t) =>
   const first = await load('startup')
   assert.deepEqual([`openai-codex/${first.model}`, first.thinking], [chosen, 'high'])
   assert.ok(first.active.includes('job_start'))
+  assert.ok(first.active.includes('project_list'))
+  assert.ok(first.commands.includes('projects'))
+  assert.ok(!first.registered.includes('projects'))
   assert.ok(!first.registered.includes('future_probe'))
 
   // Simulate a completed install pointing at another release. Extension reload cannot re-exec Pi.
@@ -105,6 +110,7 @@ test('installed Pi reloads new tools under the active role policy', async (t) =>
   assert.ok(next.registered.includes('future_probe'))
   assert.ok(next.active.includes('job_start'))
   assert.ok(!next.active.includes('future_probe'))
+  assert.equal(HandoffStore.open(destination), undefined, 'RPC never advertises a checkout')
   const [runtimeFile] = await readdir(join(root, '.pi/traces/harness/runtime'))
   const loads = (await readFile(join(root, '.pi/traces/harness/runtime', runtimeFile!), 'utf8'))
     .trim()
@@ -190,6 +196,9 @@ test('interactive exit and legacy resume identify the CLI and preserve the sessi
       PI_PACKAGE_DIR: global,
     },
   )
+  const discovered = HandoffStore.discover(root, destination)
+  assert.deepEqual(discovered, { source: null, projects: [] })
+  assert.equal(HandoffStore.open(destination), undefined, 'a TUI launch is not consent')
   const command = /To resume this session:[^\n]*\n([^\n]+)/.exec(output)?.[1]
   assert.ok(command, output.slice(-3000))
   assert.match(command, /pi-harness/)
@@ -370,4 +379,16 @@ test('an older wrapper reopens the original chat in the newly installed release'
   assert.equal(recovered.pid, first.pid)
   assert.equal(recovered.launcherWarning, undefined)
   assert.ok((await readFile(file, 'utf8')).includes(recovered.loadId))
+
+  // Open the disposable installed harness source itself, not just a repository that consumes it.
+  const quit = join(base, 'quit.ts')
+  await writeFile(quit, "export default pi => pi.on('session_start', (_e,ctx) => ctx.shutdown())")
+  const opened = spawnSync(wrapper, ['--offline', '--extension', quit], {
+    cwd: release,
+    env: { ...process.env, HOME: base, NODE_OPTIONS: terminalOptions },
+    encoding: 'utf8',
+    timeout: 20000,
+  })
+  assert.equal(opened.status, 0, opened.stderr)
+  assert.equal(HandoffStore.open(destination), undefined, 'reload never connects a checkout')
 })

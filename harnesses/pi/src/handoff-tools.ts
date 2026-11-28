@@ -5,6 +5,7 @@ import { DeliveryLedger, liveSession } from './delivery.ts'
 import { structuredResult } from './file-tools.ts'
 import { capturePiHost } from './pi-host.ts'
 import { HandoffStore } from './handoff-store.ts'
+import { registerProjects } from './handoff-projects.ts'
 import { installedReceiver, Receiver } from './handoff-receiver.ts'
 import type { HandleRequest } from './handoff-session.ts'
 
@@ -31,22 +32,37 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
 
     return undefined
   })
-  const current = () => {
-    if (!receiver || receiver.mail.local(receiver.root)?.name !== receiver.name) {
-      throw new Error('Use an enrolled project root in an installed pih session')
+  const requireHost = () => {
+    if (process.env.PI_HARNESS_WORKER || (!options && !capturePiHost().wrapper)) {
+      throw new Error('Project discovery is unavailable outside an installed pih host')
+    }
+  }
+  const current = (cwd: string) => {
+    requireHost()
+
+    if (receiver && receiver.mail.local(cwd)?.name !== receiver.name) {
+      void detach()
+    }
+
+    receiver ??= connect(cwd)
+
+    if (!receiver) {
+      throw new Error('This checkout is not connected for handoffs. Use /projects in pih.')
     }
 
     return receiver
   }
   pi.registerTool({
     name: 'project_list',
-    label: 'Discover enrolled projects',
+    label: 'Discover known projects',
     outputSchema,
     description:
-      'List project aliases and observed receiver liveness without opening a destination.',
+      'Read known pih projects and receiver presence, even from a disconnected source (null). ' +
+      'Does not connect or wake anything. An error is not an empty list.',
     parameters: Type.Object({}, { additionalProperties: false }),
-    async execute() {
-      return structuredResult({ projects: current().mail.list() })
+    async execute(_id, _args, _signal, _update, ctx) {
+      requireHost()
+      return structuredResult(HandoffStore.discover(ctx.cwd, options?.agentDir))
     },
   })
   pi.registerTool({
@@ -54,7 +70,8 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
     label: 'Send one project request',
     outputSchema,
     description:
-      'Send a minimal self-contained brief to an enrolled alias. Use discuss for advice; ' +
+      'Send to a connected project alias. ' +
+      'Use discuss for advice; ' +
       'build only for local user-authorized implementation. Reuse the key for the identical send.',
     parameters: Type.Object(
       {
@@ -66,7 +83,7 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
       { additionalProperties: false },
     ),
     async execute(_id, args, _signal, _update, ctx) {
-      const { mail, root } = current()
+      const { mail, root } = current(ctx.cwd)
       const start = installedReceiver(mail.agentDir, options?.wrapper)
       const id = mail.send(
         root,
@@ -89,8 +106,8 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
       { id: Type.String({ maxLength: 36 }) },
       { additionalProperties: false },
     ),
-    async execute(_id, { id }) {
-      const { mail, root } = current()
+    async execute(_id, { id }, _signal, _update, ctx) {
+      const { mail, root } = current(ctx.cwd)
       return structuredResult(mail.observe(root, id))
     },
   })
@@ -174,6 +191,15 @@ export function registerHandoffs(pi: ExtensionAPI, options?: HandoffOptions) {
       throw error
     }
   }
+  registerProjects(
+    pi,
+    requireHost,
+    (root) => {
+      const host = current(root)
+      host.mail.heartbeat(host.root, host.token, false, host.name)
+    },
+    options?.agentDir,
+  )
   pi.on('session_shutdown', close)
   pi.on('session_start', async (_event, ctx) => {
     await close()

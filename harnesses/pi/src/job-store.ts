@@ -182,13 +182,17 @@ export class JobStore {
   }
 
   private connect(path: string): DatabaseSync {
-    let db = new DatabaseSync(path)
-    const version = Number(
-      (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version,
-    )
-    const empty = !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'jobs'").get()
+    const options = { timeout: 5000 }
+    let db = new DatabaseSync(path, options)
+    const metadata = db
+      .prepare(
+        `SELECT user_version AS version FROM pragma_user_version
+         WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'jobs')`,
+      )
+      .get()
 
-    if (!empty && version !== schemaVersion) {
+    if (metadata && metadata.version !== schemaVersion) {
+      const version = Number(metadata.version)
 
       // Another version wrote this file. Nothing is migrated: it is kept beside a fresh store.
       db.close()
@@ -200,11 +204,12 @@ export class JobStore {
         }
       }
 
-      db = new DatabaseSync(path)
+      db = new DatabaseSync(path, options)
     }
 
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;')
+    db.exec('PRAGMA journal_mode = WAL')
     db.exec(`
+      BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS jobs(
         id TEXT PRIMARY KEY, number INTEGER NOT NULL UNIQUE, root TEXT NOT NULL,
         session TEXT NOT NULL, key TEXT, spec TEXT NOT NULL, status TEXT NOT NULL,
@@ -218,7 +223,8 @@ export class JobStore {
       CREATE TABLE IF NOT EXISTS messages(
         id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, text TEXT NOT NULL,
         at TEXT NOT NULL, taken_at TEXT);
-      PRAGMA user_version = ${schemaVersion};`)
+      PRAGMA user_version = ${schemaVersion};
+      COMMIT;`)
     return db
   }
 
@@ -303,12 +309,22 @@ export class JobStore {
 
   /** Resolve a job by its UUID, a unique prefix of it, or its short form such as j12. */
   find(reference: string): Job | undefined {
-    const short = /^j?(\d{1,9})$/i.exec(reference.trim())
-    const rows = short
-      ? this.db.prepare('SELECT * FROM jobs WHERE number = ?').all(Number(short[1]))
-      : /^[a-f0-9-]{6,36}$/.test(reference)
-        ? this.db.prepare('SELECT * FROM jobs WHERE id LIKE ?').all(reference + '%')
-        : []
+    const key = reference.trim()
+    const short = /^j?(\d{1,9})$/i.exec(key)
+
+    if (short) {
+      const row = this.db.prepare('SELECT * FROM jobs WHERE number = ?').get(Number(short[1]))
+
+      if (row) {
+        return toJob(row as Row)
+      }
+    }
+
+    if (!/^[a-f0-9-]{6,36}$/.test(key)) {
+      return undefined
+    }
+
+    const rows = this.db.prepare('SELECT * FROM jobs WHERE id GLOB ? LIMIT 2').all(key + '*')
     return rows.length === 1 ? toJob(rows[0] as Row) : undefined
   }
 
