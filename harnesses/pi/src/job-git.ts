@@ -37,6 +37,7 @@ type GitOptions = { cwd?: string; env?: NodeJS.ProcessEnv; input?: string | Buff
 
 function run(args: string[], options: GitOptions = {}): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    let inputError: NodeJS.ErrnoException | undefined
     const child = execFile(
       'git',
       ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
@@ -47,15 +48,22 @@ function run(args: string[], options: GitOptions = {}): Promise<Buffer> {
         maxBuffer: 256_000_000,
       },
       (error, stdout, stderr) => {
-        if (error) {
+
+        // An early Git failure can close stdin before the pending write completes.
+        if (inputError && (!error || inputError.code !== 'EPIPE')) {
+          reject(inputError)
+        } else if (error) {
           const detail = stderr.toString().trim().slice(0, 2000)
-          reject(new Error(`git ${args[0]} failed: ${detail || error.message}`))
+          reject(new Error(`git ${args[0]} failed: ${detail || error.message}`, { cause: error }))
         } else {
           resolve(stdout)
         }
       },
     )
-    child.stdin?.end(options.input ?? '')
+    child.stdin?.on('error', (error) => {
+      inputError = error
+    })
+    child.stdin?.end(options.input)
   })
 }
 

@@ -129,7 +129,7 @@ test('a retry after a delivery conflict rebuilds on the current files', async (t
     await writeFile(join(root, 'src/value.js'), 'export const value = 7 // user\n')
     return writes({ 'src/value.js': 'export const value = 1\n', 'src/new.js': '// new\n' })(request)
   })
-  assert.deepEqual(stopped?.result.conflicts, ['src/value.js'])
+  assert.deepEqual(stopped?.result.conflicts, ['src/value.js'], stopped?.error)
   store.requeue(job.id)
   const tasks: string[] = []
   const done = await runJob(store, job.id, async (request) => {
