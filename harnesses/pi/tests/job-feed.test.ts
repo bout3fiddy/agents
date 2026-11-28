@@ -272,90 +272,116 @@ test('a running stop waits for its outcome and never retries a sibling', async (
   assert.equal(h.store.get('j2').status, 'queued')
 })
 
-test('a destination user resumes the same retained job by title, not by session', async (t) => {
-  const guidance = 'Keep the saved file and set its value to 1.'
-  const retry = control('job_retry', { id: 'j1', guidance })
-  const h = await host(t, async (ctx) => {
-    const last = ctx.messages.at(-1)
-    return last?.role === 'user' &&
-      /Should we retry|Resume Set the value/.test(JSON.stringify(last.content))
-      ? retry
-      : 'Noted.'
-  })
-  await h.session.bindExtensions({
-    mode: 'tui',
-    uiContext: h.session.extensionRunner.getUIContext(),
-  })
-  const root = await realpath(h.root)
-  const peer = join(h.base, 'peer')
-  await mkdir(peer)
-  const agentDir = join(h.base, 'agent')
-  const mail = HandoffStore.open(agentDir, true)!
-  mail.enroll(root, 'reader')
-  mail.enroll(peer, 'catalog')
-  const noLaunch = () => assert.fail('Receiver must not restart the original request')
-  const owner = new Receiver(mail, root, 'reader', 'old', noLaunch)
-  assert.ok(owner.tick(false))
-  const id = mail.send(peer, 'source', 'reader', 'value', 'build', 'Set value', noLaunch)
-  assert.equal(mail.claim('reader', 'old')?.id, id)
-  const { job } = h.store.createOnce(
-    {
-      root,
-      session: id,
-      key: id,
-      spec: {
-        ...start,
-        mode: 'implement',
-        deliver: 'apply',
-        isolation: 'required',
-        model: 'capture/capture',
+for (const command of ['Resume Set the value:', 'Continue j1:', 'Continue j1 with that decision']) {
+  test(`off-route local control of a retained job: ${command}`, async (t) => {
+    const guidance = 'Keep the saved file and set its value to 1.'
+    const retry = control('job_retry', { id: 'j1', guidance })
+    let beforeRetry: (() => void) | undefined
+    const h = await host(t, async (ctx) => {
+      const last = ctx.messages.at(-1)
+
+      if (last?.role !== 'user' || !/continue|resume/i.test(JSON.stringify(last.content))) {
+        return 'Noted.'
+      }
+
+      beforeRetry?.()
+      beforeRetry = undefined
+      return retry
+    })
+    await h.session.bindExtensions({
+      mode: 'tui',
+      uiContext: h.session.extensionRunner.getUIContext(),
+    })
+    const root = await realpath(h.root)
+    const peer = join(h.base, 'peer')
+    await mkdir(peer)
+    const agentDir = join(h.base, 'agent')
+    const mail = HandoffStore.open(agentDir, true)!
+    mail.enroll(root, 'reader')
+    mail.enroll(peer, 'catalog')
+    const noLaunch = () => assert.fail('Receiver must not restart the original request')
+    const owner = new Receiver(mail, root, 'reader', 'old', noLaunch)
+    assert.ok(owner.tick(false))
+    const id = mail.send(peer, 'source', 'reader', 'value', 'build', 'Set value', noLaunch)
+    assert.equal(mail.claim('reader', 'old')?.id, id)
+    const { job } = h.store.createOnce(
+      {
+        root,
+        session: id,
+        key: id,
+        spec: {
+          ...start,
+          mode: 'implement',
+          deliver: 'apply',
+          isolation: 'required',
+          model: 'capture/capture',
+        },
       },
-    },
-    (j) => mail.attach(id, j.id),
-  )
-  const stopped = await runJob(h.store, job.id, async (req) => {
-    await writeFile(join(req.workspace, 'src/value.js'), '// retained\n')
-    return evidence(req, { verdict: 'blocked', summary: 'Choose the value.' })
-  })
-  assert.ok(stopped?.wip)
-  mail.finish(id, 'failed', 'Original failure')
-  mail.acknowledge('catalog', 'source', id)
-  mail.enter(root, h.session.sessionId, 'local-view', '')
-  await owner.close()
-  await h.session.prompt('Should we retry Set the value?')
-  await h.session.prompt(`Resume Set the value: ${guidance}`, { source: 'extension' })
-  assert.deepEqual(h.launches, [])
-  await h.session.prompt(`Resume Set the value: ${guidance}`)
-  assert.deepEqual(h.launches, [job.id], JSON.stringify(h.session.state.messages.slice(-4)))
-  const done = await runJob(h.store, job.id, async (req) => {
-    assert.equal(await readFile(join(req.workspace, 'src/value.js'), 'utf8'), '// retained\n')
-    assert.ok(req.task.includes(guidance))
-    await writeFile(join(req.workspace, 'src/value.js'), 'export const value = 1\n')
-    return evidence(req)
-  })
-  assert.equal(done?.status, 'done', done?.error)
-  assert.equal(done.session, job.session)
-  assert.ok(done.head)
-  assert.equal(await readFile(join(root, 'src/value.js'), 'utf8'), 'export const value = 1\n')
-  const reopened = HandoffStore.open(agentDir)!
-  const receipt = new Receiver(reopened, root, 'reader', 'new', noLaunch)
+      (j) => mail.attach(id, j.id),
+    )
+    const stopped = await runJob(h.store, job.id, async (req) => {
+      await writeFile(join(req.workspace, 'src/value.js'), '// retained\n')
+      return evidence(req, { verdict: 'blocked', summary: 'Choose the value.' })
+    })
+    assert.ok(stopped?.wip)
+    mail.finish(id, 'failed', 'Original failure')
+    mail.acknowledge('catalog', 'source', id)
+    mail.enter(root, 'other-chat', 'other-view', '')
+    const route = () => mail.inbox(root, h.session.sessionId, { id }).rows[0]!
+    assert.ok(!route().here)
+    const prompt = command.endsWith(':') ? `${command} ${guidance}` : command
+    await h.session.prompt('Continue j1 with that decision')
+    await h.session.prompt('Did j1 continue?')
+    await h.session.prompt('"Continue j1 with that decision"')
+    await h.session.prompt(`Continue j1: ${guidance}`, { source: 'extension' })
+    await h.session.prompt(`Continue j1: Use a different value.`)
+    await h.session.prompt(guidance)
+    beforeRetry = () => mail.moveHere(root, 'other-chat', 'other-view', id, route().revision)
+    await h.session.prompt(prompt)
+    assert.deepEqual(h.launches, [])
+    assert.equal(h.store.get(job.id).status, 'needs_attention')
+    await h.session.prompt(guidance)
+    await h.session.prompt(prompt)
+    assert.ok(!route().here)
+    await owner.close()
+    assert.deepEqual(h.launches, [job.id], JSON.stringify(h.session.state.messages.slice(-4)))
 
-  try {
-    assert.ok(receipt.tick(false))
-    const [linked] = reopened.recent('catalog', 'source')
-    const reply = reopened.observe(peer, linked!.id)
-    assert.equal(reply.recoveryOf, id)
-    assert.equal(reply.state, 'done')
-    assert.ok(reply.reply?.includes(done.head))
-    assert.equal(reopened.observe(peer, id).reply, 'Original failure')
-  } finally {
-    await receipt.close()
-  }
+    if (command.startsWith('Continue')) {
+      assert.equal(h.store.get(job.id).status, 'queued')
+      assert.deepEqual(h.store.takeMessages(job.id), [guidance])
+      return
+    }
 
-  assert.equal(h.store.pendingEvents(job.session).length, 1)
-  await h.waitForOutcome()
-  assert.deepEqual(h.launches, [job.id])
-})
+    const done = await runJob(h.store, job.id, async (req) => {
+      assert.equal(await readFile(join(req.workspace, 'src/value.js'), 'utf8'), '// retained\n')
+      assert.ok(req.task.includes(guidance))
+      await writeFile(join(req.workspace, 'src/value.js'), 'export const value = 1\n')
+      return evidence(req)
+    })
+    assert.equal(done?.status, 'done', done?.error)
+    assert.equal(done.session, job.session)
+    assert.ok(done.head)
+    assert.equal(await readFile(join(root, 'src/value.js'), 'utf8'), 'export const value = 1\n')
+    const reopened = HandoffStore.open(agentDir)!
+    const receipt = new Receiver(reopened, root, 'reader', 'new', noLaunch)
+
+    try {
+      assert.ok(receipt.tick(false))
+      const [linked] = reopened.recent('catalog', 'source')
+      const reply = reopened.observe(peer, linked!.id)
+      assert.equal(reply.recoveryOf, id)
+      assert.equal(reply.state, 'done')
+      assert.ok(reply.reply?.includes(done.head))
+      assert.equal(reopened.observe(peer, id).reply, 'Original failure')
+    } finally {
+      await receipt.close()
+    }
+
+    assert.equal(h.store.pendingEvents(job.session).length, 1)
+    await h.waitForOutcome()
+    assert.deepEqual(h.launches, [job.id])
+  })
+}
 
 test('a lost followed-stop wake is retried read-only in the destination session', async (t) => {
   let lost = 0
@@ -485,7 +511,7 @@ test('a shared repository store does not confer authority across worktrees', asy
   for (const job of [stale, foreign]) {
     h.store.finish(job.id, 'needs_attention')
     target = `j${job.number}`
-    await h.session.prompt(`Resume ${target}: ${guidance}`)
+    await h.session.prompt(`Continue ${target}: ${guidance}`)
     assert.equal(h.store.get(job.id).status, 'needs_attention')
   }
 

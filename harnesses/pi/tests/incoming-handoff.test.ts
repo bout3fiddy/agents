@@ -213,9 +213,8 @@ test('a collected failure can be resumed, then superseded without replay', async
   await host.session.prompt('Resume Catalog edition: Use edition 13')
   assert.deepEqual(launches, [], 'moving the request invalidates an in-flight confirmation')
   code = retry
-  await host.session.prompt('Resume Catalog edition: Use edition 13')
-  assert.deepEqual(launches, [], 'only the selected conversation can resume a peer job')
-  move(chat, 'local-view')
+  await host.session.prompt('Did j1 continue?')
+  assert.deepEqual(launches, [], 'a status question does not authorize the scripted retry')
   const followControl = HandoffStore.prototype.followControl
   const fault = t.mock.method(
     HandoffStore.prototype,
@@ -227,8 +226,10 @@ test('a collected failure can be resumed, then superseded without replay', async
     { times: 1 },
   )
   code = retry
-  await host.session.prompt('Resume Catalog edition: Use edition 13')
+  await host.session.prompt('Continue j1: Use edition 13')
   assert.deepEqual(launches, [job.id])
+  const [routed] = mail.inbox(checkout, chat, { id: request }).rows
+  assert.ok(routed && !routed.here, 'resuming does not move the request')
   assert.equal(store.get(job.id).round, 2)
   assert.equal(store.get(job.id).result.hostActions?.[0]?.capability, 'host-only-check')
   assert.equal(fault.mock.callCount(), 1)
