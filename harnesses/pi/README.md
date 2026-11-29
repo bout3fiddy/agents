@@ -39,6 +39,19 @@ background tasks continue. A correction that cannot be sent returns to the edito
 of its queue. When idle, Alt+Enter sends like Enter. Pending steers arrive together by default; an
 explicit one-at-a-time steering preference still applies.
 
+At 85% of the active model window, the orchestrator checkpoints at the end of a completed turn,
+without switching sessions or interrupting tools. It first trims bulky file and search results the
+model has already seen. Otherwise it asks the same model, without tools, to summarize a fitting
+prefix. Pi saves edits or compaction on the current branch; full history remains in the session
+file. The recent exchange and queued input stay live. Read job status from the store as usual.
+
+The threshold uses Pi’s projected usage, not the session’s lifetime total. Unknown usage waits for a
+fresh estimate. A summary covers at most 128 KiB and returns at most 2,048 tokens and 8 KiB. If an
+entry cannot fit, Pi keeps the uncovered suffix intact. With no useful cut, a failed request or no
+size reduction, it keeps history and backs off summary attempts for eight high-usage boundaries.
+Native threshold and overflow handling still run; a single huge prompt can reach Pi’s limit before
+there is a completed turn to checkpoint.
+
 The editor’s working indicator shows the latest streamed reasoning caption on one line and clears
 when idle. The installer sets transcript thinking to collapsed. Use Pi’s thinking display toggle if
 you want the full reasoning blocks; neither display mode changes the saved session.

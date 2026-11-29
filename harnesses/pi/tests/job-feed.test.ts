@@ -30,6 +30,7 @@ async function host(
   t: TestContext,
   respond: (context: Context, turn: number) => Promise<string | AssistantMessage['content']>,
   wrap: (pi: ExtensionAPI) => ExtensionAPI = (pi) => pi,
+  inputTokens?: () => number,
 ) {
   const item = await fixture()
   const launches: string[] = []
@@ -53,6 +54,7 @@ async function host(
       const reply = await respond(context, contexts.length)
       return typeof reply === 'string' ? [{ type: 'text', text: reply }] : reply
     },
+    { inputTokens },
   )
   t.after(async () => {
     await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
@@ -132,6 +134,55 @@ test('an outcome that finishes during a turn joins it at the next boundary', asy
   assert.equal(outcomes(h.contexts[2]!), 1)
   await delay(150)
   assert.equal(h.contexts.length, 4)
+})
+
+test('a user stop and queued steer survive a checkpoint during job delivery', async (t) => {
+  let input = 1
+  const bulk = 'obsolete scratchpad '.repeat(300)
+  const h = await host(
+    t,
+    async (context, turn) => {
+      if (said(context).includes('Write a continuation checkpoint')) {
+        assert.match(said(context), /Do not push/)
+        h.store.requestCancel(h.store.list()[0]!.id)
+        input = 1
+        await h.session.steer('Only explain the stopped job.')
+        return 'Do not push. Job j1 was submitted; read the store for its status.'
+      }
+
+      return turn === 1 ? startCall : 'Noted.'
+    },
+    undefined,
+    () => input,
+  )
+  await h.session.prompt(`Do not push. Set the value. ${bulk}`)
+  input = 255000
+  await h.session.prompt('New plan: inspect the result locally.')
+  await h.session.waitForIdle()
+  const next = h.contexts.find((context) => outcomes(context) === 1)!
+  assert.ok(next)
+
+  for (const detail of [
+    'Do not push',
+    'inspect the result locally',
+    'Only explain the stopped job',
+    'Stopped by the user.',
+  ]) {
+    assert.ok(said(next).includes(detail), detail)
+  }
+
+  assert.doesNotMatch(said(next), /obsolete scratchpad/)
+  const [job] = h.store.list()
+  assert.equal(job!.status, 'cancelled')
+  await h.until(() => h.store.pendingEvents(job!.session).length === 0)
+  assert.deepEqual(h.launches, [job!.id])
+  const branch = h.session.sessionManager.getBranch()
+  const checkpoint = branch.findIndex((entry) => entry.type === 'compaction')
+  const receipts = branch.filter(
+    (entry) => entry.type === 'custom_message' && entry.customType === outcomeType,
+  )
+  assert.equal(receipts.length, 1)
+  assert.ok(checkpoint >= 0 && branch.indexOf(receipts[0]!) > checkpoint)
 })
 
 test('a wake that is lost is offered again until its message is persisted', async (t) => {

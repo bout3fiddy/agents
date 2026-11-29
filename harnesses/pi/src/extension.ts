@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { registerActivityCaption } from './activity-caption.ts'
 import { registerAutoReload } from './auto-reload.ts'
+import { registerContextCheckpoint } from './context-checkpoint.ts'
 import { registerDocumentTools } from './document-tools.ts'
 import { fileTools } from './file-tools.ts'
 import { registerGitHubRunWatch } from './github-run-watch.ts'
@@ -53,6 +54,9 @@ function register(pi: ExtensionAPI, options: HarnessOptions): void {
       scriptable.add(name)
     }
   })
+
+  // Install before boundary feeds: their drafts and continue decisions follow the checkpoint.
+  registerContextCheckpoint(pi)
   registerInspectionMode(pi, scriptable, 'Script over the harness tools.')
   inspectionTools(pi)
   const workerWindow = { open: false }

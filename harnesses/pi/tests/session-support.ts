@@ -15,6 +15,7 @@ export function registerCapture(
   runtime: Pick<ModelRuntime, 'registerProvider'>,
   respond: (context: Context) => Promise<AssistantMessage['content']>,
   reasoning = false,
+  inputTokens: () => number = () => 1,
 ) {
   runtime.registerProvider('capture', {
     api: 'openai-completions',
@@ -33,6 +34,7 @@ export function registerCapture(
     ],
     streamSimple(model, context) {
       const stream = createAssistantMessageEventStream()
+      const input = inputTokens()
       const message: AssistantMessage = {
         role: 'assistant',
         api: model.api,
@@ -40,11 +42,11 @@ export function registerCapture(
         model: model.id,
         content: [],
         usage: {
-          input: 1,
+          input,
           output: 1,
           cacheRead: 0,
           cacheWrite: 0,
-          totalTokens: 2,
+          totalTokens: input + 1,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
         },
         stopReason: 'stop',
@@ -74,9 +76,9 @@ export async function captureSession(
   base: string,
   extensions: ExtensionFactory[],
   respond: (context: Context) => Promise<AssistantMessage['content']>,
-  options: { extensionPaths?: string[] } & Pick<
+  options: { extensionPaths?: string[]; inputTokens?: () => number } & Pick<
     CreateAgentSessionOptions,
-    'tools' | 'resourceLoader' | 'customTools'
+    'tools' | 'resourceLoader' | 'customTools' | 'sessionManager' | 'settingsManager'
   > = {},
 ) {
   const runtime = await ModelRuntime.create({
@@ -85,8 +87,9 @@ export async function captureSession(
     modelsStorePath: join(base, 'catalog.json'),
     refreshOnCreate: false,
   })
-  registerCapture(runtime, respond)
-  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false } })
+  registerCapture(runtime, respond, false, options.inputTokens)
+  const settingsManager =
+    options.settingsManager ?? SettingsManager.inMemory({ compaction: { enabled: false } })
   const loader = new DefaultResourceLoader({
     cwd: root,
     agentDir: base,
@@ -109,7 +112,7 @@ export async function captureSession(
     resourceLoader: options.resourceLoader ?? loader,
     ...(options.tools && { tools: options.tools }),
     ...(options.customTools && { customTools: options.customTools }),
-    sessionManager: SessionManager.create(root, join(base, 'sessions')),
+    sessionManager: options.sessionManager ?? SessionManager.create(root, join(base, 'sessions')),
   })
   await session.bindExtensions({
     onError: (error) => {
