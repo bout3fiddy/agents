@@ -11,6 +11,7 @@ import { Type } from 'typebox'
 import { taskTitleSchema, writePathSchema } from './contracts.ts'
 import { fileTools, structuredResult } from './file-tools.ts'
 import { type HandoffStore, type Request } from './handoff-store.ts'
+import { diagnose, type ToolCallFact } from './handoff-triage.ts'
 import { startScopedJob } from './job-tools.ts'
 import { installPath } from './pi-host.ts'
 import { readJson } from './state.ts'
@@ -25,6 +26,30 @@ const jobParameters = Type.Object(
   },
   { additionalProperties: false },
 )
+
+type SessionMessages = Awaited<ReturnType<typeof createAgentSession>>['session']['messages']
+
+/** Tool calls the session executed and the host's own error text for those it refused. */
+function toolCalls(messages: SessionMessages): ToolCallFact[] {
+  const errors = new Map<string, string>()
+
+  for (const message of messages) {
+    if (message.role === 'toolResult' && message.isError) {
+      const text = message.content.flatMap((part) => (part.type === 'text' ? [part.text] : []))
+      errors.set(message.toolCallId, text.join(' ') || 'error')
+    }
+  }
+
+  return messages.flatMap((message) =>
+    message.role === 'assistant'
+      ? message.content.flatMap((part) =>
+          part.type === 'toolCall'
+            ? [{ name: part.name, ...(errors.has(part.id) && { error: errors.get(part.id) }) }]
+            : [],
+        )
+      : [],
+  )
+}
 
 export type HandleRequest = (
   mail: HandoffStore,
@@ -59,11 +84,15 @@ export async function handleRequest(
     const model = settings && runtime.getModel(settings.defaultProvider, settings.defaultModel)
 
     if (!model) {
-      mail.finish(
-        r.id,
-        'failed',
-        'Select a valid default provider and model in the pih installation.',
-      )
+      const summary = 'Select a valid default provider and model in the pih installation.'
+
+      if (r.intent === 'build') {
+        const turn = { failure: 'not started: no valid default provider and model' }
+        mail.endWithoutJob(r.id, summary, diagnose(root, r.id, turn), '')
+      } else {
+        mail.finish(r.id, 'failed', summary)
+      }
+
       return
     }
 
@@ -182,12 +211,25 @@ async function runSession(
       const answer = message?.content
         .flatMap((part) => (part.type === 'text' ? [part.text] : []))
         .join('\n')
+      const completed = Boolean(answer) && message?.stopReason === 'stop'
 
-      if (!answer || message?.stopReason !== 'stop') {
+      // The host's record of this turn and its own job lookup, not the model's account of it.
+      if (r.intent === 'build') {
+        const turn = {
+          completed,
+          model: `${model.provider}/${model.id}`,
+          toolCalls: toolCalls(session.messages),
+        }
+        const summary = 'Ended without a destination job.'
+        mail.endWithoutJob(r.id, summary, diagnose(root, r.id, turn), answer ?? '')
+        return
+      }
+
+      if (!completed || !answer) {
         throw new Error('No complete model response')
       }
 
-      mail.finish(r.id, r.intent === 'build' ? 'failed' : 'done', answer)
+      mail.finish(r.id, 'done', answer)
     }
   } finally {
     signal.removeEventListener('abort', abort)

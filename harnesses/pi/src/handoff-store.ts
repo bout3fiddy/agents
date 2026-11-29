@@ -20,6 +20,15 @@ import { DatabaseSync } from 'node:sqlite'
 import { ConversationRoutes, routingSchema } from './handoff-routing.ts'
 import { blockerKind, readJobRecords, type Job, type JobStore } from './job-store.ts'
 import { outcome, resolveDisposition, type Disposition } from './handoff-disposition.ts'
+import {
+  evidenceLines,
+  normalBrief,
+  obligationSchema,
+  triageOffers,
+  type DestinationRecord,
+  type Obligation,
+  type Resolution,
+} from './handoff-triage.ts'
 import { invariant } from './invariant.ts'
 import { gitWorktreeRoot } from './tiger-style.ts'
 import { installPath } from './pi-host.ts'
@@ -60,6 +69,9 @@ export type Request = {
   job: string
 }
 export type StartReceiver = (root: string, token: string, agentDir: string) => number
+
+/** Who is sending: a user turn, or an autonomous turn, possibly one triaging a request. */
+export type SendGuard = { autonomous?: boolean; triage?: string }
 
 function projectName(p: Project) {
   return p.name.startsWith('~') ? suggestedName(p.root) : p.name
@@ -254,6 +266,7 @@ export class HandoffStore {
 
       if (mode !== 'read') {
         db.exec(routingSchema)
+        db.exec(obligationSchema)
       }
 
       return new HandoffStore(db, realpathSync(agent), now)
@@ -466,6 +479,7 @@ export class HandoffStore {
     brief: string,
     start: StartReceiver,
     priorId = '',
+    guard: SendGuard = {},
   ) {
     if (
       !['discuss', 'build'].includes(intent) ||
@@ -509,6 +523,8 @@ export class HandoffStore {
         throw new Error('Mailbox full; forget collected terminal requests')
       }
 
+      this.guardSend(source, session, p.name, intent, brief, guard)
+
       if (
         !sameCheckout(p, this.agentDir) ||
         (p.name.startsWith('~') && gitWorktreeRoot(p.root) !== p.root)
@@ -534,7 +550,148 @@ export class HandoffStore {
           .run(token, failure ? 'failed' : 'queued', failure, id)
       }
 
+      if (guard.triage) {
+        const closed = this.closeTriage(guard.triage, { kind: 'diagnostic', request: id })
+        invariant(closed, 'A guarded triage send closes its open obligation')
+      }
+
       return id
+    })
+  }
+
+  /**
+   * Zero automatic resends: an autonomous turn may not send a build to a destination where this
+   * conversation's build ended without a job. A triage turn may ask that destination one
+   * question that is not the unchanged brief.
+   */
+  private guardSend(
+    source: string,
+    session: string,
+    dest: string,
+    intent: Intent,
+    brief: string,
+    guard: SendGuard,
+  ) {
+    invariant(this.db.isTransaction, 'A send guard must serialize with the send')
+    invariant(!guard.triage || guard.autonomous, 'A triage turn is never user input')
+
+    if (!guard.autonomous) {
+      return
+    }
+
+    const lineage = this.db
+      .prepare(
+        `SELECT 1 FROM obligations o JOIN requests r ON r.id=o.request
+        WHERE r.source=? AND r.session=? AND r.dest=? LIMIT 1`,
+      )
+      .get(source, session, dest)
+
+    if (intent === 'build' && (lineage || guard.triage)) {
+      throw new Error(
+        'No automatic build resend after a build ended without a destination job. ' +
+          'Escalate with project_escalate; a new build needs a new user request.',
+      )
+    }
+
+    if (!guard.triage) {
+      return
+    }
+
+    const row = this.db
+      .prepare(
+        `SELECT r.dest,r.brief,o.state FROM obligations o JOIN requests r ON r.id=o.request
+        WHERE o.request=? AND r.source=? AND r.session=?`,
+      )
+      .get(guard.triage, source, session) as { dest: string; brief: string; state: string }
+
+    if (!row || row.state === 'closed') {
+      throw new Error('This triage already recorded its action')
+    }
+
+    if (row.dest !== dest) {
+      throw new Error('A triage question goes only to the destination that ended the build')
+    }
+
+    if (normalBrief(row.brief) === normalBrief(brief)) {
+      throw new Error('The unchanged brief is refused. Ask what the host record leaves open.')
+    }
+  }
+
+  private closeTriage(id: string, resolution: Resolution) {
+    invariant(this.db.isTransaction, 'Closing a triage must serialize with its action')
+    return (
+      this.db
+        .prepare(
+          `UPDATE obligations SET state='closed',resolution=?
+          WHERE request=? AND state IN ('pending','woken')`,
+        )
+        .run(JSON.stringify(resolution), id).changes > 0
+    )
+  }
+
+  /**
+   * The destination host ends a handled build that linked no job. Its own lookup is the
+   * evidence; the model's answer is kept apart as unverified peer text.
+   */
+  endWithoutJob(id: string, summary: string, record: DestinationRecord, peer: string) {
+    invariant(record.observer === 'destination host', 'Only a host record is evidence')
+    const reply = peer ? `${summary} Destination explanation (unverified): ${peer}` : summary
+    return this.atomic(() => {
+      const ended = this.db
+        .prepare(
+          `UPDATE requests SET state='failed',reply=? WHERE id=? AND intent='build' AND job=''
+          AND state='handling'`,
+        )
+        .run(reply.slice(0, 4000), id).changes
+
+      // A receiver retired before this turn ended: its obligation still gets the real lookup.
+      this.db
+        .prepare("UPDATE obligations SET evidence=?,peer=? WHERE request=? AND evidence=''")
+        .run(JSON.stringify(record), peer.slice(0, 4000), id)
+      return ended > 0
+    })
+  }
+
+  /** This conversation's open obligations, oldest first. */
+  obligations(source: string, session: string) {
+    return this.db
+      .prepare(
+        `SELECT o.*,r.dest,r.brief FROM obligations o JOIN requests r ON r.id=o.request
+        WHERE r.source=? AND r.session=? AND o.state<>'closed' ORDER BY r.rowid LIMIT 16`,
+      )
+      .all(source, session) as (Obligation & { dest: string; brief: string })[]
+  }
+
+  /** Count one durable wake offer. False once the offers are spent or the turn has started. */
+  offerTriage(source: string, session: string, id: string) {
+    return (
+      this.db
+        .prepare(
+          `UPDATE obligations SET offers=offers+1 WHERE request=? AND state='pending'
+          AND offers<? AND request IN (SELECT id FROM requests WHERE source=? AND session=?)`,
+        )
+        .run(id, triageOffers, source, session).changes > 0
+    )
+  }
+
+  /** Recorded on the actual start of the triage turn, never on the offer. */
+  wake(source: string, session: string, id: string) {
+    return (
+      this.db
+        .prepare(
+          `UPDATE obligations SET state='woken' WHERE request=? AND state='pending'
+          AND request IN (SELECT id FROM requests WHERE source=? AND session=?)`,
+        )
+        .run(id, source, session).changes > 0
+    )
+  }
+
+  resolveTriage(source: string, session: string, id: string, resolution: Resolution) {
+    return this.atomic(() => {
+      const own = this.db
+        .prepare('SELECT 1 FROM requests WHERE id=? AND source=? AND session=?')
+        .get(id, source, session)
+      return Boolean(own) && this.closeTriage(id, resolution)
     })
   }
 
@@ -959,6 +1116,8 @@ export class HandoffStore {
     const online = live(p, this.now())
     const offline = !online || r.token !== p.token
     const state = offline && ['queued', 'handling'].includes(r.state) ? 'interrupted' : r.state
+    const o = this.db.prepare('SELECT * FROM obligations WHERE request=?').get(id) as
+      Obligation | undefined
     return {
       id,
       destination: projectName(p),
@@ -967,6 +1126,14 @@ export class HandoffStore {
       job: r.job || undefined,
       ...(r.key.startsWith('recovery:') && { recoveryOf: r.key.split(':')[1] }),
       reply: r.reply || undefined,
+      ...(o && {
+        triage: {
+          state: o.state,
+          hostRecord: evidenceLines(o),
+          ...(o.peer && { peerExplanation: { untrusted: true, text: o.peer.slice(0, 1200) } }),
+          ...(o.resolution && { resolution: JSON.parse(o.resolution) as Resolution }),
+        },
+      }),
     }
   }
 
@@ -978,11 +1145,13 @@ export class HandoffStore {
     invariant(limit > 0 && limit <= 32, 'Outgoing request display is bounded')
     const rows = this.db
       .prepare(
-        `SELECT r.id,r.intent,r.brief,r.state,r.reply,r.job,r.token AS sent,p.* FROM requests r
-        JOIN projects p ON p.name=r.dest WHERE r.source=? AND r.session=?
-        ORDER BY r.rowid DESC LIMIT ?`,
+        `SELECT r.id,r.intent,r.brief,r.state,r.reply,r.job,r.token AS sent,
+        coalesce(o.state,'') AS triage,coalesce(o.resolution,'') AS resolution,p.* FROM requests r
+        JOIN projects p ON p.name=r.dest LEFT JOIN obligations o ON o.request=r.id
+        WHERE r.source=? AND r.session=? ORDER BY r.rowid DESC LIMIT ?`,
       )
-      .all(source, session, limit) as (Project & Request & { sent: string })[]
+      .all(source, session, limit) as (Project &
+      Request & { sent: string; triage: string; resolution: string })[]
     const now = this.now()
     return rows.map((r) => {
       const online = live(r, now)
@@ -996,6 +1165,10 @@ export class HandoffStore {
         receiver: online ? (r.ready ? 'live' : 'starting') : 'offline',
         job: r.job || undefined,
         reply: r.reply.slice(0, 2000) || undefined,
+        triage: r.triage || undefined,
+        escalatedTo: r.resolution
+          ? (JSON.parse(r.resolution) as Resolution & { owner?: string }).owner
+          : undefined,
       }
     })
   }
@@ -1089,10 +1262,11 @@ export class HandoffStore {
 
     return this.db
       .prepare(
-        `SELECT id FROM requests WHERE source=? AND session=?
-      AND notified=0 AND state IN ('done','failed') ORDER BY rowid`,
+        `SELECT r.id,o.request IS NOT NULL AS owed FROM requests r
+      LEFT JOIN obligations o ON o.request=r.id WHERE r.source=? AND r.session=?
+      AND r.notified=0 AND r.state IN ('done','failed') ORDER BY r.rowid`,
       )
-      .all(source, session) as { id: string }[]
+      .all(source, session) as { id: string; owed: number }[]
   }
 
   acknowledge(source: string, session: string, id: string) {
@@ -1109,6 +1283,7 @@ export class HandoffStore {
         throw new Error('Request is active')
       }
 
+      this.db.prepare('DELETE FROM obligations WHERE request=?').run(id)
       this.db.prepare('DELETE FROM requests WHERE id=?').run(id)
     })
   }

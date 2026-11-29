@@ -89,7 +89,10 @@ databases. The installation-private SQLite mailbox holds aliases, fenced receive
 idempotency keys and bounded briefs and replies. A receiver handles one brief in a fresh Pi
 orchestrator context. A build links the request to an ordinary destination job before its launch;
 the job store remains authoritative for checks and delivery. A replacement receiver collects a
-linked outcome without running the request again. Neither discovery nor status launches a process.
+linked outcome without running the request again. Neither discovery nor status launches a process. A
+build that ends without a linked job becomes an obligation of its sending conversation in the same
+transaction. The destination host attaches its own job lookup and turn record. The sender gets one
+fenced triage turn, then a host escalation; it never resends automatically.
 
 ## Authority
 

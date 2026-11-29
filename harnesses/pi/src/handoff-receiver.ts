@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { HandoffStore, type StartReceiver } from './handoff-store.ts'
 import { handleRequest, type HandleRequest } from './handoff-session.ts'
+import { diagnose } from './handoff-triage.ts'
 import { blockerKind, readJobRecords } from './job-store.ts'
 import { jobStore } from './job-tools.ts'
 import { capturePiHost } from './pi-host.ts'
@@ -158,12 +159,20 @@ export class Receiver {
 
     if (request) {
       this.handling = this.handle(this.mail, this.root, request, this.controller.signal)
-        .catch(() => {
-          this.mail.failHandling(
-            request.id,
+        .catch((error: unknown) => {
+          const summary =
             'Destination could not complete its turn. Check model ' +
-              'settings, authentication and project instructions there. Do not blindly resend.',
-          )
+            'settings, authentication and project instructions there. Do not blindly resend.'
+
+          if (request.intent !== 'build') {
+            this.mail.failHandling(request.id, summary)
+            return
+          }
+
+          // Only the error class crosses: provider messages can carry account details.
+          const failure = `did not complete (${error instanceof Error ? error.name : 'unknown'})`
+          const record = diagnose(this.root, request.id, { failure })
+          this.mail.endWithoutJob(request.id, summary, record, '')
         })
         .finally(() => {
           this.handling = undefined

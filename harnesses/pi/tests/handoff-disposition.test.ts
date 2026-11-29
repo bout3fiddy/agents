@@ -330,6 +330,7 @@ test('competing hosts and late return cannot duplicate execution', async (t) => 
   )
   decide('a')
   assert.match(mail.observe(peer, id).reply!, /Which destination behavior/)
+  assert.equal(mail.observe(peer, id).triage, undefined, 'a clarification is a deliberate reply')
   assert.throws(() => decide('a'), /no longer pending/)
   const lost = send('lost')
   assert.equal(starts, 0, 'no detached receiver raced a live conversation')

@@ -10,13 +10,14 @@ import { DeliveryLedger, liveSession } from './delivery.ts'
 import { structuredResult } from './file-tools.ts'
 import { capturePiHost, installPath } from './pi-host.ts'
 import { HandoffStore, identity } from './handoff-store.ts'
+import { evidenceLines, triageContent, triageOffers, type Obligation } from './handoff-triage.ts'
 import { registerProjects } from './handoff-projects.ts'
 import { IncomingConversation, registerInbox } from './handoff-inbox.ts'
 import type { Launcher } from './job-runner.ts'
 import { installedReceiver, Receiver } from './handoff-receiver.ts'
 import type { HandleRequest } from './handoff-session.ts'
 import { plain, SidebarModel, type SidebarEntry, type Tone } from './sidebar-model.ts'
-import { projectResultType } from './sidebar-notices.ts'
+import { projectResultType, type ProjectResultDetails } from './sidebar-notices.ts'
 
 export type HandoffOptions = {
   agentDir: string
@@ -86,7 +87,32 @@ function remember(agentDir: string, roots: KnownCheckout[]) {
   }
 }
 
-export type BuildTurn = { request?: { id: string; revision: number } }
+/**
+ * The current run: a peer disposition, a triage of a build that ended without a job, and whether
+ * a local user started it. Only a user turn may send a build after such an ending.
+ */
+export type BuildTurn = {
+  request?: { id: string; revision: number }
+  triage?: { id: string }
+  autonomous?: boolean
+}
+
+// A triage turn reads, asks its destination one question or escalates. Nothing else.
+const triageTools = new Set([
+  'codemode',
+  'project_status',
+  'project_list',
+  'project_send',
+  'project_escalate',
+  'job_status',
+  'project_read',
+  'project_search',
+  'read',
+  'grep',
+  'find',
+  'ls',
+])
+const unanswered = 'The source turn recorded no diagnostic question or escalation.'
 
 type Outgoing = ReturnType<HandoffStore['outgoing']>[number]
 
@@ -105,7 +131,14 @@ function outgoingEntry(request: Outgoing): SidebarEntry {
     failed: ['Could not finish', 'failed'],
     interrupted: ['Interrupted · destination offline', 'failed'],
   }
-  const [state, tone] = words[request.state] ?? [request.state, 'unknown']
+  const owner = request.escalatedTo
+  const triage: Record<string, [string, Tone]> = {
+    pending: ['Ended without a destination job · returned here', 'attention'],
+    woken: ['Ended without a destination job · diagnosing', 'attention'],
+    closed: [owner ? `Ended without a job · escalated to ${owner}` : 'Diagnostic sent', 'failed'],
+  }
+  const [state, tone]: [string, Tone] = (request.triage && triage[request.triage]) ||
+    words[request.state] || [request.state, 'unknown']
   const brief = plain(request.brief, 400)
   return {
     key: `outgoing:${request.id}`,
@@ -145,18 +178,43 @@ export function registerHandoffs(
   let inbox: IncomingConversation | undefined
   let timer: NodeJS.Timeout | undefined
   const ledger = new DeliveryLedger()
-  pi.on('before_agent_start', (event) => {
+  pi.on('before_agent_start', (event, ctx) => {
+    const custom = event.messageType === 'custom' ? event.message : undefined
+    const details = custom?.details as ProjectResultDetails | undefined
     turn.request =
-      event.messageType === 'custom' && event.message.customType === buildMessage
-        ? (event.message.details as { id: string; revision: number })
+      custom?.customType === buildMessage
+        ? (custom.details as { id: string; revision: number })
         : undefined
+    turn.autonomous = event.messageType !== 'user'
+    turn.triage = undefined
+    const session = liveSession(ctx)
+
+    // The obligation is woken by the start of its own turn, never by the offer.
+    if (custom?.customType === projectResultType && details?.triage && receiver && session) {
+      turn.triage = receiver.mail.wake(receiver.name, session, details.id)
+        ? { id: details.id }
+        : undefined
+    }
   })
+
+  // A triage left woken is escalated by the next idle tick, here or after a restart.
   pi.on('agent_settled', () => {
     turn.request = undefined
+    turn.triage = undefined
+    turn.autonomous = undefined
   })
   pi.on('tool_call', (event) => {
     if (turn.request && !['codemode', 'project_dispose'].includes(event.toolName)) {
       return { block: true, reason: 'Peer disposition cannot act on this checkout or another job.' }
+    }
+
+    if (turn.triage && !triageTools.has(event.toolName)) {
+      return {
+        block: true,
+        reason:
+          'A triage turn may read, ask its destination one question or escalate. Local or ' +
+          'peer work needs a new user request.',
+      }
     }
 
     if (
@@ -164,6 +222,7 @@ export function registerHandoffs(
         'project_list',
         'project_send',
         'project_status',
+        'project_escalate',
         'project_incoming',
         'project_dispose',
       ].includes(event.toolName) &&
@@ -286,8 +345,45 @@ export function registerHandoffs(
         args.brief,
         startReceiver,
         args.priorId,
+        { autonomous: turn.autonomous, triage: turn.triage?.id },
       )
       return structuredResult(mail.observe(root, id))
+    },
+  })
+  pi.registerTool({
+    name: 'project_escalate',
+    label: 'Escalate a build that ended without a job',
+    outputSchema,
+    description:
+      'For a build this conversation sent that ended without a destination job: record who ' +
+      'must act, the evidenced blocker and the next authorized step. Never resends.',
+    parameters: Type.Object(
+      {
+        id: Type.String({ minLength: 36, maxLength: 36 }),
+        owner: Type.Union([
+          Type.Literal('user'),
+          Type.Literal('destination'),
+          Type.Literal('source'),
+        ]),
+        blocker: Type.String({ minLength: 1, maxLength: 600 }),
+        next: Type.String({ minLength: 1, maxLength: 400 }),
+      },
+      { additionalProperties: false },
+    ),
+    async execute(_id, args, _signal, _update, ctx) {
+      const { mail, root, name } = current(sourceRoot())
+      const resolution = {
+        kind: 'escalated' as const,
+        owner: args.owner,
+        blocker: args.blocker,
+        next: args.next,
+      }
+
+      if (!mail.resolveTriage(name, ctx.sessionManager.getSessionId(), args.id, resolution)) {
+        throw new Error('No open build triage for that request in this conversation')
+      }
+
+      return structuredResult(mail.observe(root, args.id))
     },
   })
   pi.registerTool({
@@ -305,12 +401,102 @@ export function registerHandoffs(
     },
   })
 
+  /** One visible, evidenced escalation. Recorded first, so a crash cannot repeat a wake. */
+  function escalate(host: Receiver, session: string, o: Obligation, reason: string) {
+    const resolution = { kind: 'host-escalation' as const, owner: 'user' as const, reason }
+
+    if (!host.mail.resolveTriage(host.name, session, o.request, resolution)) {
+      return
+    }
+
+    const status = host.mail.observe(host.root, o.request)
+    const evidence = evidenceLines(o)
+    pi.sendMessage(
+      {
+        customType: projectResultType,
+        display: true,
+        details: {
+          id: o.request,
+          destination: status.destination,
+          state: status.state,
+          receiver: status.receiver,
+          escalation: reason,
+          evidence,
+        } satisfies ProjectResultDetails,
+        content: [
+          `Host escalation: build request ${o.request} to ${status.destination} ended ` +
+            'without a destination job. The request is terminal; your goal is unresolved.',
+          reason,
+          ...evidence.map((line) => `- ${line}`),
+          'Owner: you. Nothing was resent. Next: open pih at the destination to inspect its ' +
+            'setup, or ask for a changed request.',
+        ].join('\n'),
+      },
+      { triggerTurn: false },
+    )
+  }
+
+  /** Offer one triage turn, or escalate one that started without action. True when it acted. */
+  function triage(session: string, host: Receiver, now: number) {
+    for (const o of host.mail.obligations(host.name, session)) {
+      if (turn.triage?.id === o.request) {
+        continue
+      }
+
+      if (o.state === 'woken') {
+        escalate(host, session, o, unanswered)
+        return true
+      }
+
+      if (o.offers >= triageOffers) {
+        escalate(host, session, o, `The triage turn did not start after ${triageOffers} offers.`)
+        return true
+      }
+
+      const key = `triage:${o.request}`
+
+      // Another host of this conversation may have offered or started it since the read.
+      if (!ledger.dueWhileIdle(key, now) || !host.mail.offerTriage(host.name, session, o.request)) {
+        continue
+      }
+
+      ledger.offer(key, now)
+      const status = host.mail.observe(host.root, o.request)
+      const content = triageContent({
+        id: o.request,
+        destination: status.destination,
+        receiver: status.receiver,
+        evidence: evidenceLines(o),
+        peer: o.peer,
+      })
+      const details: ProjectResultDetails = {
+        id: o.request,
+        destination: status.destination,
+        state: status.state,
+        receiver: status.receiver,
+        triage: true,
+        evidence: evidenceLines(o),
+      }
+      pi.sendMessage(
+        { customType: projectResultType, display: true, details, content },
+        { triggerTurn: true },
+      )
+      return true
+    }
+
+    return false
+  }
+
   function notify(ctx: ExtensionContext, session: string, host: Receiver) {
     if (!ctx.isIdle()) {
       return
     }
 
     const rows = host.mail.recent(host.name, session, startReceiver)
+
+    if (triage(session, host, Date.now())) {
+      return
+    }
 
     if (!rows.length) {
       return
@@ -334,7 +520,8 @@ export function registerHandoffs(
       }
     }
 
-    const next = rows.find((r) => !delivered.has(r.id) && ledger.dueWhileIdle(r.id, now))
+    // A build that ended without a job is delivered as its triage, never as a plain reply.
+    const next = rows.find((r) => !r.owed && !delivered.has(r.id) && ledger.dueWhileIdle(r.id, now))
 
     if (next) {
       ledger.offer(next.id, now)

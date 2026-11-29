@@ -117,6 +117,28 @@ the job runs in the background. The shared inbox shows a quiet count; nobody has
   exact-title [checkout job controls](../README.md). Either path checks that the conversation still
   follows the request before applying the decision. No origin shell is required.
 
+## A build that ends without a destination job
+
+A build that ends `failed` from `queued`, `handling` or `admitted` with no linked job returns to the
+conversation that sent it. The mailbox records this obligation in the same transaction as the
+terminal state. A clarification, a discussion, a linked job (stopped, failed or done) and other
+conversations at the source never create one.
+
+- The destination host records its own read: a bounded lookup of its job store for the request, the
+  handling turn's model, tool calls and refusals, and whether `job_start` was ever called. It runs
+  no worker, check or sandbox probe, so isolation availability stays **not measured** unless a job
+  start was refused. The model's explanation is kept separately as untrusted peer text.
+- When the sending conversation is idle, Pi starts one triage turn with that record. The turn may
+  read, ask the same destination **one** question that is not the unchanged brief, or call
+  `project_escalate` with an owner (`user`, `destination` or `source`), the evidenced blocker and
+  the next authorized step. Builds, other destinations, local jobs and the shell are refused there.
+- A busy sender keeps the obligation. Each wake is counted in the mailbox, so a restart neither
+  loses it nor repeats a started turn. A turn that records nothing, or three offers that never start
+  a turn, end in one visible host escalation to the user. Nothing is resent.
+- An autonomous turn never sends another build to that destination from the same conversation. Only
+  a new local user request can. `project_status` shows the host record, the peer text and the
+  resolution under `triage`.
+
 ## If the handoff stops
 
 The launcher starts a fresh destination Pi session with the installation's default provider and

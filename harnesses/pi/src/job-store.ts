@@ -937,6 +937,15 @@ export function readJobRecords(root: string) {
         const row = db.prepare('SELECT * FROM jobs WHERE root=? AND id=?').get(root, id)
         return row && toJob(row as Row)
       },
+      linked(request: string, limit: number) {
+        const rows = db
+          .prepare(
+            `SELECT * FROM jobs WHERE root=? AND (session=? OR key=?)
+          ORDER BY number DESC LIMIT ?`,
+          )
+          .all(root, request, request, limit) as Row[]
+        return rows.map(toJob)
+      },
       close: () => db.close(),
     }
   } catch (error) {

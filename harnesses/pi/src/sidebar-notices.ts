@@ -18,6 +18,39 @@ export type ProjectResultDetails = {
   receiver?: string
   job?: string
   reply?: string
+
+  /** A build that ended without a destination job, returned to this conversation. */
+  triage?: boolean
+
+  /** The host's escalation reason once no action was recorded. */
+  escalation?: string
+
+  /** Host-authored lines, shown on demand. Never peer text. */
+  evidence?: string[]
+}
+
+/** A build returned without a job: concise state, host evidence on demand. */
+function describeReturnedBuild(details: ProjectResultDetails, at: number): SidebarEntry {
+  const destination = plain(details.destination, 80) || 'Another project'
+  const escalation = plain(details.escalation, 300)
+  return {
+    key: `${escalation ? 'escalation' : 'triage'}:${details.id}`,
+    project: destination,
+    title: `Build ${destination}: ended without a destination job`,
+    state: escalation ? `Needs you · ${sentence(escalation, 90)}` : 'Returned here to diagnose',
+    tone: escalation ? 'failed' : 'attention',
+    ...(escalation && { action: 'Fix the destination setup or ask for a changed request' }),
+    detail: present([
+      "The request is terminal; the user's goal it served is not done.",
+      escalation && 'Nothing was resent.',
+    ]),
+    meta: present([
+      ...(details.evidence ?? []).map((line) => plain(line, 400)),
+      details.receiver && `Destination receiver: ${details.receiver}`,
+      `Request reference: ${details.id.slice(0, 8)}`,
+    ]),
+    at,
+  }
 }
 
 export type BuildRequestDetails = { id: string; revision: number; source?: string; brief?: string }
@@ -190,6 +223,10 @@ export function describeJob(job: JobOutcome, project: string): SidebarEntry {
 }
 
 export function describeProjectResult(details: ProjectResultDetails, at: number): SidebarEntry {
+  if (details.triage || details.escalation) {
+    return describeReturnedBuild(details, at)
+  }
+
   const destination = plain(details.destination, 80) || 'Another project'
   const state = details.state ?? 'done'
   const reply = plain(details.reply, 2000)
