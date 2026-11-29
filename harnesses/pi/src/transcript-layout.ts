@@ -22,13 +22,8 @@ import { invariant } from './invariant.ts'
  * Conversation layout for Pi's transcript and composer.
  *
  * Assistant prose, tool activity and the composer share one text column: Pi's own one-cell
- * margin. A sent user message is a bubble against the right edge of the chat: a thin border, one
- * cell of padding on each side, as wide as its longest row and at most `bubbleShare` percent of
- * the chat. Pi's own renderer wraps the message at the bubble's inner width, so the text stays
- * left-aligned inside it, code and paths included. From `layoutMinimum` up to `bubbleMinimum`
- * columns a full box would cost too much width: the message keeps its rows and a bar marks its
- * right edge. Rows are cropped or prefixed, never re-wrapped, so ANSI styling, code, tables,
- * diffs and images keep the renderer's exact output.
+ * margin. User messages use a fitted, padded surface against the chat's right edge. Pi wraps
+ * their Markdown at the inner width. The caption belongs to the layout, not the message.
  *
  * Pi exposes no hook for message layout. Its interactive mode mounts one component tree on the
  * renderer: the document (header, resources, chat) first, then the input dock containers. This
@@ -38,11 +33,14 @@ import { invariant } from './invariant.ts'
  */
 export const textColumn = 1
 
-/** Below this chat width Pi's own layout is used unchanged. */
+/** Below this width the composer keeps Pi's own layout. */
 export const layoutMinimum = 24
 
-/** From this chat width a user message is a bordered bubble; below it an edge bar marks it. */
-export const bubbleMinimum = 40
+// Two gutters, a wide glyph and the five-cell clock must fit.
+const transcriptMinimum = 8
+
+/** In a split pane use the available width rather than squeezing text below this size. */
+const comfortableWidth = 32
 
 /** The widest a bubble grows, in percent of the chat width. */
 export const bubbleShare = 80
@@ -50,7 +48,7 @@ export const bubbleShare = 80
 /** Cells between a bubble and the right edge of the chat, matching the left margin. */
 export const rightInset = 1
 
-/** Border and padding cells a bubble adds around its text, per row. */
+/** Horizontal padding cells a bubble adds around its text, per row. */
 const bubbleFrame = 4
 
 const decorated = Symbol.for('pi-harness.transcript-layout')
@@ -58,7 +56,7 @@ const decorated = Symbol.for('pi-harness.transcript-layout')
 const escape = String.fromCharCode(27)
 const bell = String.fromCharCode(7)
 
-/** Ends any style or hyperlink a cropped row left open, before the bubble's right border. */
+/** Ends any style or hyperlink a cropped row left open, before the bubble's right padding. */
 const reset = escape + '[0m' + escape + ']8;;' + bell
 
 /** OSC 133 prompt-zone markers. Pi's renderers only recognize them at the start of a line. */
@@ -84,6 +82,7 @@ type Block = Placed & {
   width: number
   childWidth: number
   source: readonly string[]
+  timestamp: unknown
   region: MouseRegion
 }
 
@@ -210,29 +209,48 @@ export function decorate(source: readonly string[], prefix: number): Placed {
   return { lines, left: prefix, row: -first }
 }
 
-function frameStyle(theme: Theme) {
-  return (text: string) => (plain() ? text : theme.fg('borderMuted', text))
+const sendTime = Symbol('user turn send time')
+const sgr = new RegExp(`${escape}\\[[0-9;:]*m`, 'g')
+
+function clock(timestamp: unknown) {
+  if (typeof timestamp !== 'number' && typeof timestamp !== 'string') {
+    return ''
+  }
+
+  const date = new Date(timestamp)
+
+  if (!Number.isFinite(date.getTime())) {
+    return ''
+  }
+
+  return [date.getHours(), date.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':')
 }
 
-/** The widest bubble for a chat width, border and padding included. */
+/** The widest bubble for a chat width, padding included. */
 export function bubbleLimit(width: number) {
-  invariant(width >= bubbleMinimum, 'Only a wide chat has bubbles')
+  invariant(width >= transcriptMinimum, 'A decorated chat has room for padding')
   const share = Math.floor((width * bubbleShare) / 100)
-  return Math.min(width - textColumn - rightInset, Math.max(bubbleMinimum - 8, share))
+  return Math.min(100, width - textColumn - rightInset, Math.max(comfortableWidth, share))
 }
 
-/** The width Pi renders a user message at, so it wraps inside the bubble or beside the bar. */
+/** The width Pi renders a user message at, so it wraps inside the padded surface. */
 export function userWidth(width: number, pad: number) {
-  return width >= bubbleMinimum ? bubbleLimit(width) - bubbleFrame + 2 * pad : width - 2
+  return bubbleLimit(width) - bubbleFrame + 2 * pad
 }
 
 /**
  * A sent user message as a bubble against the right edge. Pi drew the message at the bubble's
  * widest inner width with its own panel padding; each row is cropped to the longest row's cells
- * plus one padding cell on each side, so a short message gets a small bubble and the panel
+ * plus two padding cells on each side, so a short message gets a small bubble and the panel
  * colour fills it evenly.
  */
-export function bubble(source: readonly string[], width: number, pad: number, theme: Theme) {
+export function bubble(
+  source: readonly string[],
+  width: number,
+  pad: number,
+  theme: Theme,
+  timestamp?: unknown,
+) {
   const inner = bubbleLimit(width) - bubbleFrame
   invariant(inner >= 1, 'A bubble has room for text')
   const { first, lead, trail, rows } = trim(source, textlessRow)
@@ -241,51 +259,35 @@ export function bubble(source: readonly string[], width: number, pad: number, th
     return { lines: [], left: 0, row: 0 }
   }
 
-  const used = rows.map((row) => visibleWidth(stripTerminalSequences(row.text).trimEnd()) - pad)
-  const content = Math.min(inner, Math.max(1, ...used))
+  const used = rows.reduce(
+    (max, row) => Math.max(max, visibleWidth(stripTerminalSequences(row.text).trimEnd()) - pad),
+    1,
+  )
+  const content = Math.min(inner, used)
   const left = width - rightInset - (content + bubbleFrame)
-  const style = frameStyle(theme)
   const indent = ' '.repeat(left)
-  const edge = '─'.repeat(content + 2)
+  const background = plain() ? '' : theme.getBgAnsi('userMessageBg')
+  const paint = (cells: string) => (background ? background + cells + escape + '[49m' : cells)
+  const cushion = indent + paint(' '.repeat(content + bubbleFrame))
   const middle = rows.map((row, index) => {
-    const cells =
-      pad >= 1
-        ? sliceByColumn(row.text, pad - 1, content + 2, true)
-        : ' ' + sliceByColumn(row.text, 0, content, true) + ' '
-    const fill = ' '.repeat(Math.max(0, content + 2 - visibleWidth(cells)))
+    const cells = sliceByColumn(row.text, pad, content, true)
+    const fill = ' '.repeat(2 + Math.max(0, content - visibleWidth(cells)))
     const own = index === 0 || index === rows.length - 1 ? '' : row.own
-    return own + indent + style('│') + cells + reset + fill + style('│')
+    return own + indent + paint('  ' + (cells + reset).replace(sgr, '$&' + background) + fill)
   })
 
   // Prompt markers belong at the start of the bubble's first and last rows.
   const opening = lead + (rows[0]?.own ?? '')
   const closing = (rows.length > 1 ? rows.at(-1)!.own : '') + trail
-  const lines = [
-    opening + indent + style('╭' + edge + '╮'),
-    ...middle,
-    closing + indent + style('╰' + edge + '╯'),
-  ]
+  const time = clock(timestamp)
+  const caption =
+    time && ' '.repeat(width - rightInset - time.length) + (plain() ? time : theme.fg('dim', time))
+  const lines = [opening + cushion, ...middle, closing + cushion, ...(caption ? [caption] : [])]
   invariant(
     lines.every((line) => visibleWidth(line) <= width - rightInset),
     'A bubble fits inside the chat',
   )
   return { lines, left: pad >= 1 ? left + 2 - pad : left + 2, row: 1 - first }
-}
-
-/** A narrow chat: the message keeps its rows and a bar marks its right edge. */
-export function edgeMarked(source: readonly string[], width: number, theme: Theme): Placed {
-  const { first, lead, trail, rows } = trim(source, textlessRow)
-  const style = frameStyle(theme)
-  const lines = rows.map((row, index) => {
-    const markers = (index === 0 ? lead : '') + row.own + (index === rows.length - 1 ? trail : '')
-    const fill = ' '.repeat(Math.max(0, width - 2 - visibleWidth(row.text)))
-    return markers + row.text + reset + fill + ' ' + style('│')
-  })
-  invariant(
-    lines.every((line) => visibleWidth(line) <= width),
-    'Edge-marked rows fit inside the chat',
-  )
-  return { lines, left: 0, row: -first }
 }
 
 class TranscriptLayout implements Layout {
@@ -295,6 +297,7 @@ class TranscriptLayout implements Layout {
   constructor(
     private readonly chat: Container,
     private readonly theme: Theme,
+    private readonly historyTime: (id: string) => number | undefined,
   ) {}
 
   invalidate() {
@@ -312,24 +315,35 @@ class TranscriptLayout implements Layout {
     const cached = this.blocks.get(child)
 
     // Some components draw a fresh array of the same rows each frame; reuse their block too.
-    if (cached?.width === width && cached.speaker === speaker && sameRows(cached.source, source)) {
+    const timestamp =
+      speaker === 'user'
+        ? (Reflect.get(child, sendTime) ??
+          cached?.timestamp ??
+          this.historyTime(Reflect.get(child, 'messageId')) ??
+          Reflect.get(child, 'timestamp'))
+        : undefined
+
+    if (
+      cached?.width === width &&
+      cached.speaker === speaker &&
+      cached.timestamp === timestamp &&
+      sameRows(cached.source, source)
+    ) {
       return cached
     }
 
     const placed =
       speaker !== 'user'
         ? decorate(source, prefix)
-        : width >= bubbleMinimum
-          ? bubble(source, width, pad, this.theme)
-          : edgeMarked(source, width, this.theme)
+        : bubble(source, width, pad, this.theme, timestamp)
     const region = cached?.region ?? new MouseRegion(child, () => undefined)
-    const block = { ...placed, child, speaker, width, childWidth, source, region }
+    const block = { ...placed, child, speaker, width, childWidth, source, timestamp, region }
     this.blocks.set(child, block)
     return block
   }
 
   render(width: number): readonly string[] {
-    if (width < layoutMinimum) {
+    if (width < transcriptMinimum) {
       this.frame = undefined
       return Container.prototype.render.call(this.chat, width)
     }
@@ -365,7 +379,7 @@ class TranscriptLayout implements Layout {
   }
 
   handleMouse(event: TuiMouseEvent) {
-    if (event.width < layoutMinimum) {
+    if (event.width < transcriptMinimum) {
       return Container.prototype.handleMouse.call(this.chat, event)
     }
 
@@ -514,14 +528,18 @@ function claimed(container: Decorated) {
   return Object.hasOwn(container, 'render') && container[decorated] === undefined
 }
 
-export function attachConversationLayout(tui: TUI, theme: Theme) {
+export function attachConversationLayout(
+  tui: TUI,
+  theme: Theme,
+  historyTime: (id: string) => number | undefined,
+) {
   const found = conversationContainers(tui)
 
   if (!found || claimed(found.chat) || claimed(found.dock)) {
     return false
   }
 
-  attach(found.chat, new TranscriptLayout(found.chat, theme))
+  attach(found.chat, new TranscriptLayout(found.chat, theme, historyTime))
   attach(found.dock, new ComposerLayout(found.dock))
   tui.requestRender()
   return true
@@ -565,11 +583,43 @@ export function registerTranscriptLayout(pi: ExtensionAPI) {
     ctx.ui.setWidget(
       'pi-conversation-layout',
       (tui, theme) => {
-        mounted = attachConversationLayout(tui, theme) ? tui : undefined
+        mounted = attachConversationLayout(tui, theme, (id) => {
+          const entry = id && ctx.sessionManager.getEntry(id)
+          return entry && entry.type === 'message' && entry.message.role === 'user'
+            ? entry.message.timestamp
+            : undefined
+        })
+          ? tui
+          : undefined
         return { render: () => [], invalidate() {}, dispose: release }
       },
       { placement: 'belowEditor' },
     )
+  })
+
+  // Live turns lack the history entry metadata Pi passes to replayed components. Bind only
+  // the user component appended between this exact message's start and end events.
+  let firstChild = -1
+  pi.on('message_start', ({ message }) => {
+    firstChild =
+      message.role === 'user' && mounted
+        ? (conversationContainers(mounted)?.chat.children.length ?? -1)
+        : -1
+  })
+  pi.on('message_end', ({ message }) => {
+    const chat = mounted && conversationContainers(mounted)?.chat
+
+    if (message.role === 'user' && chat && firstChild >= 0) {
+      for (const child of chat.children.slice(firstChild)) {
+        if (child instanceof UserMessageComponent) {
+          Reflect.set(child, sendTime, message.timestamp)
+        }
+      }
+
+      mounted?.requestRender()
+    }
+
+    firstChild = -1
   })
   pi.on('session_shutdown', () => release())
 }

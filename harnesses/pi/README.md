@@ -120,16 +120,15 @@ right of the chat and editor: 114 columns at the default width. Once shown it st
 terminal is six columns narrower, so resizing near the boundary does not make it flicker.
 
 **Workers** lists this conversation's jobs, project requests it follows and build requests it sent
-to other projects. Each row starts with a glyph and one short state, for example **Working**,
-**Checking**, **Needs your answer**, **Blocked · host action needed** or **Done · checks passed**,
-followed by the job and its title, wrapped at words. Rows are grouped: **Current** holds anything
-running, waiting or needing you, with decisions and blockers first; **Failed** stays open; **Done**
-and **Cancelled** start folded with their counts. A group longer than six rows ends in **+N more**.
-**Notifications** lists job outcomes, project replies and incoming build requests in three exclusive
-groups: **Needs you**, **Unread** and a folded **Read**. Reading a notice never hides an action it
-carries. The tab badge counts Needs you plus Unread. Answered discussions with another project
-appear only as notifications. The same words replace the raw notice boxes in the transcript; the
-model still receives the original messages.
+to other projects. The wrapped task title comes first. **Current** lists decisions and blockers
+before other active work, with the current stage below the title. **Failed** and **Done** show
+recent outcomes; **Cancelled** starts folded. The rail widens on larger screens and budgets rows by
+their wrapped height. Select **+N more** to browse a group's remaining entries. **Notifications**
+lists job outcomes, project replies and incoming build requests in three exclusive groups: **Needs
+you**, **Unread** and a folded **Read**. Reading a notice never hides an action it carries. The tab
+badge counts Needs you plus Unread. Answered discussions with another project appear only as
+notifications. The same words replace the raw notice boxes in the transcript; the model still
+receives the original messages.
 
 Colour is selective and never the only signal: accent for active work, amber for what needs you, red
 for failures, green only for a completion whose checks passed. The rail and its pop-out show
@@ -139,16 +138,16 @@ place to inspect a worker's conversation.
 Click a tab, a heading to fold it or a row to open it. Clicking never moves the cursor out of the
 editor, so a draft is safe. A row opens a pop-out beside the rail with the full title and sections
 for **Needs you**, **What's happening** or **Outcome**, and **Checks**. Scope, checkout and
-references stay under **Details**; press `d` or click it. Esc closes the pop-out. With an empty
-editor, `/sidebar` gives the rail the keyboard and brightens its border: ↑↓ select, Enter opens a
-row or folds a heading, Tab switches tabs, `a` marks notifications read and Esc returns to the
-editor. Any other key goes back to the editor and is typed there. Opening or `a` marks a notice
-read; scrolling, focus and resizing do not.
+references stay under **Details**; press `d` or click it. Esc closes the pop-out. Press `F6` even
+with a draft, or enter `/sidebar`, to browse: ↑↓ select, Enter opens a row or folds a heading, Tab
+switches tabs, `a` marks notifications read and Esc returns to the editor. Any other key goes back
+to the editor and is typed there. Opening or `a` marks a notice read; scrolling, focus and resizing
+do not.
 
-On a narrower terminal one line above the editor summarizes both tabs; click it or enter `/sidebar`
-for a drawer at the right edge. `/sidebar wider`, `/sidebar narrower` and `/sidebar reset` change
-the rail width between 26 and 58 columns; there is no drag handle. `/sidebar hide` and
-`/sidebar show` override the automatic display, and `/workers panel` opens the Workers tab.
+On a narrower terminal one line above the editor summarizes both tabs; click it or press `F6` for a
+drawer at the right edge. `/sidebar wider`, `/sidebar narrower` and `/sidebar reset` change the rail
+width between 26 and 58 columns; there is no drag handle. `/sidebar hide` and `/sidebar show`
+override the automatic display, and `/workers panel` opens the Workers tab.
 
 Other projects appear only through this conversation's own request receipts. The sidebar reads,
 never controls: cancelling, retrying and answering stay with `/jobs`, `/incoming` and the
@@ -219,17 +218,12 @@ Exercise the terminal view with `uv run --with pexpect --with pyte scripts/check
 ## Conversation layout
 
 Assistant prose, tool activity and the composer's draft share one text column: Pi's own one-cell
-margin. A sent user message is a bubble against the chat's right edge, one cell in from it: a thin
-border, one cell of padding on each side and no blank rows inside. It is as wide as its longest row
-and at most 80 percent of the chat; Pi's renderer wraps longer text inside it, so every row, code
-and paths included, stays left-aligned. The chat beside the sidebar rail is the chat, so a bubble
-sits next to the rail, never under it. From 24 up to 40 columns a box would cost too much width: the
-message keeps its rows and a bar marks its right edge. One blank row separates blocks when the
-speaker changes; consecutive tool rows form a group with no blank rows. Each block is drawn by Pi's
-own renderer and then only prefixed or cropped, so code, tables, diffs, images and ANSI styling are
-not re-wrapped. With `NO_COLOR` set the harness adds no colour; the border and bar are plain glyphs.
-A chat narrower than 24 columns uses Pi's own layout. Assistant prose has no separate width limit:
-Pi renders a whole message at one width, so narrowing prose would also narrow its code and tables.
+margin. A user turn fits its longest row, up to 100 cells wide. Its right edge sits one cell from
+the chat boundary, never under the rail. Pi wraps the Markdown inside a continuous, padded message
+background. The local send time sits underneath; it is not part of the message. `NO_COLOR` keeps the
+placement without adding colour. Below eight cells Pi draws the transcript unchanged. Assistant
+prose has no separate width limit: Pi renders a whole message at one width, so narrowing prose would
+also narrow its code and tables.
 
 Pi offers no message-layout hook, so `src/transcript-layout.ts` decorates its chat container and the
 editor's container on the running renderer and restores them at shutdown.

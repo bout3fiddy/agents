@@ -26,7 +26,6 @@ import {
 import {
   chatColumns,
   DetailView,
-  groupRows,
   railFits,
   railLimits,
   SidebarFolds,
@@ -252,15 +251,14 @@ test('colors are selective: accent active, amber for you, red failed, green veri
     entry('work:done', { state: 'Done', tone: 'done' }),
   ])
   const folds = new SidebarFolds()
-  folds.toggle('done')
   const { theme, spans } = recording()
   new SidebarView(model, theme, () => 30, { open() {}, leave() {} }, folds).render(sidebarColumns)
   const color = (text: string) => spans.find((span) => span.text === text)?.color
-  assert.equal(color('Working'), 'accent')
-  assert.equal(color('Needs your answer'), 'warning')
-  assert.equal(color('Could not finish'), 'error')
-  assert.equal(color('Done · checks passed'), 'success')
-  assert.equal(color('Done'), 'text', 'Done without a check receipt is not green')
+  assert.equal(color('●'), 'accent')
+  assert.equal(color('!'), 'warning')
+  assert.equal(color('Could not finish'), undefined, 'The heading already names failed rows')
+  assert.ok(spans.some((span) => span.text === '✓' && span.color === 'success'))
+  assert.ok(spans.some((span) => span.text === '✓' && span.color === 'text'))
   assert.ok(!spans.some((span) => span.color === 'dim'), 'Nothing is dim-on-dim')
 })
 
@@ -296,8 +294,8 @@ test('the rail fills exact display cells and maps clicks and keys to rows and he
   const lines = view.render(sidebarColumns)
   assert.match(lines[0]!, /\[ Workers 2 \]/, 'The active tab reads without color')
   assert.match(lines.join('\n'), /▾ Current 2/)
-  assert.match(lines.join('\n'), /▸ Done 1/)
-  assert.ok(!lines.join('\n').includes('Finished'), 'Done starts folded')
+  assert.match(lines.join('\n'), /▾ Done 1/)
+  assert.ok(lines.join('\n').includes('Finished'), 'Recent outcomes are visible')
 
   // The press is claimed so no text selection starts; a click on a row opens it.
   const second = rowOf(lines, 'Second')
@@ -307,6 +305,8 @@ test('the rail fills exact display cells and maps clicks and keys to rows and he
 
   // A click on a heading unfolds it, and the rows below move by the rows it adds.
   view.handleMouse(mouse('click', 4, rowOf(lines, 'Done 1')))
+  assert.match(view.render(sidebarColumns).join('\n'), /▸ Done 1/)
+  view.handleMouse(mouse('click', 4, rowOf(view.render(sidebarColumns), 'Done 1')))
   const unfolded = view.render(sidebarColumns)
   assert.match(unfolded.join('\n'), /▾ Done 1/)
   view.handleMouse(mouse('click', 4, rowOf(unfolded, 'Finished')))
@@ -329,6 +329,7 @@ test('the rail fills exact display cells and maps clicks and keys to rows and he
 
 test('groups are exclusive, counts are conserved and folds survive refreshes', () => {
   const model = new SidebarModel()
+  const groupRows = 14
   const settled = Array.from({ length: groupRows + 3 }, (_, index) =>
     entry(`work:d${index}`, { title: `Done ${index}`, tone: 'done', state: 'Done' }),
   )
@@ -346,12 +347,11 @@ test('groups are exclusive, counts are conserved and folds survive refreshes', (
     [2, 1, groupRows + 3, 1],
   )
   assert.equal(model.active(), 2, 'The Workers badge counts current rows only')
-  const { view } = rail(model, 40)
-  view.folds.toggle('done')
+  const { view } = rail(model, 22)
   let text = view.render(sidebarColumns).join('\n')
   assert.match(text, /▾ Failed 1/, 'Failed history is visible')
   assert.match(text, /▸ Cancelled 1/)
-  assert.match(text, /\+3 more · show all/, 'A long group is bounded')
+  assert.match(text, /\+\d+ more · show all/, 'A long group is bounded')
   view.focused = true
 
   // Select "+3 more" with the keyboard and show the rest.
@@ -365,7 +365,7 @@ test('groups are exclusive, counts are conserved and folds survive refreshes', (
 
   view.handleInput('\r')
   text = view.render(sidebarColumns).join('\n')
-  assert.match(text, new RegExp(`Done ${groupRows + 2}`))
+  assert.ok(view.items().some((item) => item.key === `work:d${groupRows + 2}`))
 
   // A job settles: it moves from Current to Done, and the folds stay as the user left them.
   model.setWorkers('jobs', [
@@ -375,7 +375,7 @@ test('groups are exclusive, counts are conserved and folds survive refreshes', (
   text = view.render(sidebarColumns).join('\n')
   assert.match(text, /▾ Current 1/)
   assert.match(text, new RegExp(`▾ Done ${groupRows + 4}`))
-  assert.match(text, /▸ Cancelled 1/)
+  assert.ok(view.items().some((item) => item.key === 'group:cancelled'))
 
   // Notifications: Needs you, Unread and Read are exclusive; reading keeps an action visible.
   model.notify('jobs', entry('job:ask', { action: 'Decide', tone: 'attention' }))
@@ -397,6 +397,34 @@ test('groups are exclusive, counts are conserved and folds survive refreshes', (
   )
 })
 
+test('failed briefs spend the available height on tasks, not repeated status labels', () => {
+  const model = new SidebarModel()
+  model.setWorkers(
+    'requests',
+    Array.from({ length: 12 }, (_, i) =>
+      entry(`outgoing:${i}`, {
+        title: `Validate catalog edition ${i}`,
+        project: 'Build · to catalog',
+        state: 'Could not finish',
+        tone: 'failed',
+        at: i,
+      }),
+    ),
+  )
+  const tall = rail(model, 32).view.render(46).join('\n')
+  assert.match(tall, /▾ Failed 12/)
+  assert.equal(tall.match(/Validate catalog edition/g)?.length, 12)
+  assert.ok(!tall.includes('Could not finish'))
+  const { view, opened } = rail(model, 14)
+  const compact = view.render(46)
+  const more = rowOf(compact, 'show all')
+  const overflow = view.items().find((item) => item.kind === 'more')
+  assert.ok(overflow?.kind === 'more' && overflow.hidden > 0)
+  view.handleMouse(mouse('click', 4, more))
+  view.handleInput('\r')
+  assert.deepEqual(opened, [overflow.firstHidden], 'Expanding lands on the first hidden task')
+})
+
 test('scrolling, focus and resizing never mark anything read', () => {
   const model = new SidebarModel()
 
@@ -407,7 +435,11 @@ test('scrolling, focus and resizing never mark anything read', () => {
   const { view } = rail(model, 12)
   view.switchTo('notifications')
   const unread = model.unread()
-  assert.match(view.render(sidebarColumns).join('\n'), /↓ \d+ more line/, 'Overflow is announced')
+  assert.match(
+    view.render(sidebarColumns).join('\n'),
+    /\+10 more · show all/,
+    'Overflow is announced',
+  )
 
   for (const width of [railLimits.min, sidebarColumns, railLimits.max]) {
     view.focused = !view.focused

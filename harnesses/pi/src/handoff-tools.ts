@@ -142,10 +142,8 @@ function outgoingEntry(request: Outgoing): SidebarEntry {
   const brief = plain(request.brief, 400)
   return {
     key: `outgoing:${request.id}`,
-    project: `to ${request.destination}`,
-
-    // The destination names the row, so similar briefs to different projects stay distinct.
-    title: `${request.intent === 'build' ? 'Build' : 'Ask'} ${request.destination}: ${brief}`,
+    project: `${request.intent === 'build' ? 'Build' : 'Ask'} · to ${request.destination}`,
+    title: brief,
     state,
     tone,
     ...(request.state === 'waiting' && {

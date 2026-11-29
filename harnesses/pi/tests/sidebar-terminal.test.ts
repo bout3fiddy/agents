@@ -230,19 +230,19 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, asyn
   await ui.until('outcome turn', () => seen.join('\n').includes('Background job outcome'))
   assert.match(chat(view), /! j2 Pick ISBN edition/)
 
-  // Current first with the decision ahead of active work; history folded with a count; the
+  // Current first with the decision ahead of active work; recent history visible; the
   // answered discussion is only a notification. Every state is whole and in plain words.
   const text = rail(view)
   assert.match(text, /Workers 4/)
   assert.match(text, /▾ Current 4/)
-  assert.match(text, /! Needs your answer · j2/)
-  assert.match(text, /● Working · j1 Add ISBN parser/)
-  assert.match(text, /● Checking · j4 Refactor/)
-  assert.match(text, /● Delivering · j5 Refactor/)
-  assert.match(text, /▸ Done 1/)
-  assert.ok(!text.includes('Normalize hyphens'), 'Done history starts folded')
-  assert.ok(!text.includes('Ask catalog'), 'An answered discussion is not a worker')
-  assert.ok(text.indexOf('Needs your answer') < text.indexOf('Working · j1'), text)
+  assert.match(text, /! j2 Pick ISBN edition/)
+  assert.match(text, /● j1 Add ISBN parser/)
+  assert.match(text, /● j4 Refactor/)
+  assert.match(text, /● j5 Refactor/)
+  assert.match(text, /▾ Done 1/)
+  assert.ok(text.includes('Normalize hyphens'), 'Recent outcomes start visible')
+  assert.ok(!text.includes('How do you store'), 'An answered discussion is not a worker')
+  assert.ok(text.indexOf('Needs your answer') < text.indexOf('j1 Add ISBN'), text)
   assert.match(flat(text), /j2 Pick ISBN edition 版本🙂/, 'A short title wraps whole')
   assert.ok(traceFree(text), text)
   t.diagnostic(`wide 120x40\n${view.text}`)
@@ -252,21 +252,23 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, asyn
   view = await ui.until('draft', (v) => chat(v).includes('draft'))
   const heading = locateInRail(view, 'Done 1', at)
   terminal.click(heading.x, heading.y)
+  await ui.until('done folded', (v) => rail(v).includes('▸ Done 1'))
+  terminal.click(heading.x, heading.y)
   view = await ui.until('done open', (v) => rail(v).includes('▾ Done 1'))
-  assert.match(flat(rail(view)), /✓ Done · checks passed · j3 Normalize hyphens/)
+  assert.match(flat(rail(view)), /✓ j3 Normalize hyphens/)
   terminal.type(' text')
   view = await ui.until('draft continues', (v) => chat(v).includes('draft text'))
 
-  // Keyboard only, no modifiers: /sidebar focuses it, arrows select, Enter opens, Esc returns.
+  // Keyboard only: F6 focuses it, arrows select, Enter opens, Esc returns.
   for (let index = 0; index < 'draft text'.length; index++) {
     terminal.key('\x7f')
   }
 
-  command('/sidebar')
+  terminal.key('\x1b[17~')
   view = await ui.until('rail focused', (v) => rail(v).includes('Esc editor'))
   assert.match(rail(view), /›▾ Done 1/, 'Focus resumes on the heading last clicked')
   terminal.key(up)
-  view = await ui.until('selection moved', (v) => rail(v).includes('›● Working · j1'))
+  view = await ui.until('selection moved', (v) => rail(v).includes('›● j1'))
   const project = basename(checkout).slice(0, 12)
   assert.ok(rail(view).includes(project), 'The selected row also says where it runs')
   terminal.key(enter)
@@ -303,11 +305,11 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, asyn
   assert.match(rail(view), new RegExp(`▾ Needs you ${needs}`))
   assert.match(rail(view), new RegExp(`▾ Unread ${unread}`))
   terminal.key(escape)
-  view = await ui.until('editor focus', (v) => rail(v).includes('/sidebar to use'))
+  view = await ui.until('editor focus', (v) => rail(v).includes('F6 to browse'))
   command('/sidebar')
   await ui.until('focused again', (v) => rail(v).includes('Esc editor'))
   terminal.type('h')
-  view = await ui.until('typing returns to editor', (v) => rail(v).includes('/sidebar to'))
+  view = await ui.until('typing returns to editor', (v) => rail(v).includes('F6 to browse'))
   assert.match(chat(view), /^ h\s*$/m)
   terminal.key('\x7f')
 
@@ -316,7 +318,7 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, asyn
   view = await ui.until('workers tab', (v) => rail(v).includes('Add ISBN parser'))
   terminal.key(escape)
   command('/sidebar hide')
-  view = await ui.until('hidden', (v) => !beside(v) && !v.text.includes('click or /sidebar'))
+  view = await ui.until('hidden', (v) => !beside(v) && !v.text.includes('F6 browse'))
   command('/sidebar show')
   view = await ui.until('shown', beside)
 
@@ -343,17 +345,24 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, asyn
   const read = board.unread()
   size(threshold - 6)
   view = await ui.until('hysteresis keeps it', (v) => beside(v) && v.text.includes('draft text!'))
+  terminal.key('\x1b[17~')
+  await ui.until('browse before resize', (v) => rail(v).includes('Esc editor'))
   size(threshold - 7)
-  view = await ui.until('narrow', (v) => v.text.includes('click or /sidebar') && !beside(v))
+  view = await ui.until('narrow', (v) => v.text.includes('F6 browse') && !beside(v))
+  terminal.key('\x1b[D')
+  terminal.type('X')
+  await ui.until('resize returned to draft', (v) => v.text.includes('draft textX!'))
+  terminal.key('\x7f')
+  terminal.key('\x1b[C')
   size(threshold - 1)
-  view = await ui.until('still narrow', (v) => v.text.includes('click or /sidebar'))
+  view = await ui.until('still narrow', (v) => v.text.includes('F6 browse'))
   assert.ok(!beside(view), view.text)
   size(threshold - 7)
-  view = await ui.until('narrow again', (v) => v.text.includes('click or /sidebar'))
+  view = await ui.until('narrow again', (v) => v.text.includes('F6 browse'))
   assert.equal(board.unread(), read, 'Resizing marks nothing read')
 
   // Narrow: one line opens a drawer at the right edge over the chat; Esc returns to the draft.
-  const indicator = locate(view, 'click or /sidebar')
+  const indicator = locate(view, 'F6 browse')
   terminal.click(indicator.x, indicator.y)
   view = await ui.until('drawer', (v) => v.text.includes('Esc editor'))
   const drawer = { columns: at.columns, rail: sidebarColumns + 4 }
@@ -363,6 +372,14 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, asyn
   t.diagnostic(`narrow drawer ${at.columns}\n${view.text}`)
   terminal.key(escape)
   view = await ui.until('drawer closed', (v) => !v.text.includes('Esc editor'))
+  terminal.key('\x1b[17~')
+  await ui.until('drawer via F6 with draft', (v) => v.text.includes('Esc editor'))
+  terminal.key(enter)
+  await ui.until('narrow detail', (v) => v.text.includes('[× Close]'))
+  terminal.key(escape)
+  await ui.until('drawer restored', (v) => !v.text.includes('[× Close]'))
+  terminal.key(escape)
+  await ui.until('drawer released', (v) => !v.text.includes('Esc editor'))
   terminal.type('?')
   view = await ui.until('draft after drawer', (v) => v.text.includes('draft text!?'))
   size(threshold)
@@ -417,15 +434,19 @@ test('sidebar journey in the real fullscreen terminal', { timeout: 90000 }, asyn
   const note = 'Keep this note beside the rail'
   command(note)
   const bubbleBeside = (v: Screen) => {
-    const found = locate(v, '│ ' + note)
-    const line = v.lines[found.y]!
-    const right = found.x + visibleWidth('│ ' + note + ' │') - 1
-    return beside(v) && sliceByColumn(line, right, 1, true) === '│'
-      ? { ...found, right }
-      : undefined
+    const found = locate(v, note)
+    const time = sliceByColumn(v.lines[found.y + 2] ?? '', 0, railStart(at)).trim()
+    const right = found.x + visibleWidth(note) + 1
+    return beside(v) && /^\d\d:\d\d$/.test(time) ? { ...found, right } : undefined
   }
 
-  for (const columns of [132, threshold - 6]) {
+  for (const [columns, expectedRail] of [
+    [132, 34],
+    [160, 46],
+    [192, 58],
+    [threshold - 6, 34],
+  ] as const) {
+    at.rail = expectedRail
     size(columns)
     view = await ui.until(`bubble at ${columns}`, (v) => {
       try {

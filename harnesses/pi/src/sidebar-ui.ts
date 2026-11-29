@@ -43,8 +43,10 @@ export type SidebarTab = 'workers' | 'notifications'
 type Color = Parameters<Theme['fg']>[0]
 export type GroupId = WorkerGroup | NoticeGroup
 
-/** Rows a group shows before an accessible "+N more" row. */
-export const groupRows = 6
+/** Wider terminals give wrapped task names more room; explicit widths stay fixed. */
+export function preferredColumns(columns: number) {
+  return columns >= 176 ? railLimits.max : columns >= 140 ? 46 : sidebarColumns
+}
 
 const groups: Record<SidebarTab, [GroupId, string][]> = {
   workers: [
@@ -72,13 +74,13 @@ const headingColor: Record<GroupId, Color> = {
 
 /**
  * Which groups are open and which show every row. Shared by the rail and its drawer, so a
- * fold survives resizes, the drawer and refreshes. Settled history starts folded.
+ * fold survives resizes, the drawer and refreshes. Recent outcomes start visible.
  */
 export class SidebarFolds {
   readonly open: Record<GroupId, boolean> = {
     current: true,
     failed: true,
-    done: false,
+    done: true,
     cancelled: false,
     needs: true,
     unread: true,
@@ -101,7 +103,7 @@ export class SidebarFolds {
 type Item =
   | { kind: 'group'; key: string; group: GroupId; label: string; count: number }
   | { kind: 'entry'; key: string; entry: SidebarEntry | Notice }
-  | { kind: 'more'; key: string; group: GroupId; hidden: number }
+  | { kind: 'more'; key: string; group: GroupId; hidden: number; firstHidden: string }
 
 type Line = { text: string; item: number }
 
@@ -142,8 +144,7 @@ function wrapped(text: string, width: number, limit: number) {
 
 /**
  * The Workers and Notifications rail. It never takes focus on its own: clicks act without
- * moving keyboard focus, and only /sidebar focuses it. Esc or any key it does not use returns
- * focus to the editor, so a draft is never interrupted.
+ * moving keyboard focus. Esc or an unused key returns focus to the editor.
  */
 export class SidebarView implements Component, Focusable {
   focused = false
@@ -152,6 +153,7 @@ export class SidebarView implements Component, Focusable {
     workers: undefined,
     notifications: undefined,
   }
+  private width = sidebarColumns
   private hits: { row: number; tab?: SidebarTab; item?: Item; from?: number; to?: number }[] = []
   private cache?: { key: string; lines: string[] }
 
@@ -175,25 +177,72 @@ export class SidebarView implements Component, Focusable {
       this.tab === 'workers' ? workerGroup(entry) : noticeGroup(entry as Notice)
     const items: Item[] = []
 
-    for (const [group, label] of groups[this.tab]) {
-      const members = entries.filter((entry) => of(entry) === group)
+    const sections = groups[this.tab]
+      .map(([group, label]) => ({
+        group,
+        label,
+        members: entries.filter((entry) => of(entry) === group),
+        count: 0,
+      }))
+      .filter(({ members }) => members.length)
+    let room = this.rows() - 5 - sections.length
+    const inner = Math.max(4, this.width - leftEdge)
 
-      if (!members.length) {
-        continue
+    // Reserve an overflow row for each open section. Give each a preview, then spend the
+    // remaining cells in urgency order. The last entry replaces the overflow row.
+
+    for (const section of sections) {
+      if (this.folds.open[section.group]) {
+        room--
+      }
+    }
+
+    const allocate = (section: (typeof sections)[number], preview: boolean) => {
+      if (!this.folds.open[section.group]) {
+        return
       }
 
+      while (section.count < section.members.length) {
+        const entry = section.members[section.count]!
+        const item = { kind: 'entry' as const, key: entry.key, entry }
+        const cost =
+          this.renderItem(item, false, inner).length -
+          Number(section.count + 1 === section.members.length)
+
+        if (!preview && !this.folds.full.has(section.group) && cost > room) {
+          break
+        }
+
+        section.count++
+        room -= cost
+
+        if (preview) {
+          break
+        }
+      }
+    }
+    sections.forEach((section) => allocate(section, true))
+    sections.forEach((section) => allocate(section, false))
+
+    for (const { group, label, members, count } of sections) {
       items.push({ kind: 'group', key: `group:${group}`, group, label, count: members.length })
 
       if (!this.folds.open[group]) {
         continue
       }
 
-      const shown = this.folds.full.has(group) ? members : members.slice(0, groupRows)
+      const shown = members.slice(0, count)
       items.push(...shown.map((entry): Item => ({ kind: 'entry', key: entry.key, entry })))
 
       if (shown.length < members.length) {
         const hidden = members.length - shown.length
-        items.push({ kind: 'more', key: `more:${group}`, group, hidden })
+        items.push({
+          kind: 'more',
+          key: `more:${group}`,
+          group,
+          hidden,
+          firstHidden: members[count]!.key,
+        })
       }
     }
 
@@ -242,6 +291,7 @@ export class SidebarView implements Component, Focusable {
       this.folds.toggle(item.group)
     } else if (item?.kind === 'more') {
       this.folds.expand(item.group)
+      this.selected[this.tab] = item.firstHidden
     } else if (item) {
       this.actions.open(item.key)
     }
@@ -303,7 +353,8 @@ export class SidebarView implements Component, Focusable {
   }
 
   render(width: number): string[] {
-    const height = Math.max(6, this.rows())
+    this.width = width
+    const height = Math.max(1, this.rows())
     const key = [
       this.model.revision,
       this.folds.revision,
@@ -332,7 +383,7 @@ export class SidebarView implements Component, Focusable {
 
     // The rail sits right of the chat, so its border faces the chat; focus brightens it.
     const edge = this.theme.fg(this.focused ? 'borderAccent' : 'borderMuted', '│')
-    const lines = [...body, ...footer].map((line) => edge + ' ' + pad(line, inner))
+    const lines = [...body, ...footer].slice(0, height).map((line) => pad(edge + ' ' + line, width))
     invariant(lines.length === height, 'The sidebar fills its column exactly')
     this.cache = { key, lines }
     return lines
@@ -407,26 +458,23 @@ export class SidebarView implements Component, Focusable {
       : this.noticeRow(item.entry as Notice, mark, chosen, width)
   }
 
-  /** The state first and always whole, then the title, wrapping at words to a second line. */
+  /** The title leads. Only active work needs a stage below its title. */
   private workerRow(entry: SidebarEntry, mark: string, chosen: boolean, width: number) {
     const room = width - rowIndent
-    const stateLines = wrapTextWithAnsi(entry.state, Math.max(4, room)).length
     const title = chosen ? this.theme.bold(entry.title) : entry.title
-    const text =
-      this.theme.fg(toneColor(entry), entry.state) +
-      this.theme.fg('muted', ' · ') +
-      this.theme.fg('text', title)
-    const lines = wrapped(text, room, stateLines + 1)
+    const lines = wrapped(this.theme.fg('text', title), room, 2)
     const glyph = this.theme.fg(toneColor(entry), glyphs[entry.tone])
     const rows = lines.map(
       (line, index) => (index ? ' '.repeat(rowIndent) : `${mark}${glyph} `) + line,
     )
 
-    if (chosen) {
-      const where = entry.action ? `Needs you · ${entry.project}` : entry.project
-      rows.push(
-        this.theme.fg(entry.action ? 'warning' : 'muted', truncateToWidth(`   ${where}`, width)),
-      )
+    const context = workerGroup(entry) === 'current' ? entry.state : ''
+
+    const project = chosen || entry.key.startsWith('outgoing:') ? entry.project : ''
+
+    if (context || project) {
+      const where = [context, project].filter(Boolean).join(' · ')
+      rows.push(this.theme.fg('muted', truncateToWidth(`   ${where}`, width)))
     }
 
     return rows
@@ -452,7 +500,7 @@ export class SidebarView implements Component, Focusable {
     const readAll = this.tab === 'notifications' && this.model.unread() ? ' · a read all' : ''
     const help = this.focused
       ? ['↑↓ select · Enter open or fold', `Tab switch · Esc editor${readAll}`]
-      : ['Click a row or a heading', '/sidebar to use the keyboard']
+      : ['Click a row or a heading', 'F6 to browse']
     return [
       this.theme.fg('borderMuted', '─'.repeat(width)),
       ...help.map((line) => this.theme.fg('muted', line)),
@@ -563,35 +611,40 @@ export class DetailView implements Component, Focusable {
 
   render(width: number): string[] {
     const entry = this.model.find(this.key)
-    const inner = Math.max(10, width - 4)
+    const inner = Math.max(1, width - 4)
     const edge = (text: string) => this.theme.fg('borderAccent', text)
     const close = '[× Close]'
     const heading = entry ? `${glyphs[entry.tone]} ${entry.title}` : 'No longer listed'
-    const titles = wrapTextWithAnsi(this.theme.bold(heading), inner - visibleWidth(close) - 1)
+    const titleWidth = Math.max(1, inner - visibleWidth(close) - 1)
+    const titles = wrapTextWithAnsi(this.theme.bold(heading), titleWidth)
     const state = entry
       ? this.theme.fg(toneColor(entry), this.theme.bold(entry.state)) +
         this.theme.fg('muted', ` · ${entry.project}`)
       : this.theme.fg('muted', 'This item has gone.')
-    const header = [
-      pad(titles[0] ?? '', inner - visibleWidth(close) - 1) + ' ' + close,
-      ...titles.slice(1),
-      ...wrapTextWithAnsi(state, inner),
+    const header = pad(titles[0] ?? '', titleWidth) + ' ' + close
+
+    // Only the first row is pinned: even a many-line title can scroll out of the way.
+    const body = [
+      ...[
+        ...titles.slice(1),
+        ...wrapTextWithAnsi(state, inner),
+        this.theme.fg('borderMuted', '─'.repeat(inner)),
+      ].map((text) => ({ text, meta: false })),
+      ...(entry ? this.sections(entry, inner) : []),
     ]
-    const body = entry ? this.sections(entry, inner) : []
     this.bodyLength = body.length
-    const space = Math.max(3, Math.min(this.rows() - 4, 40) - header.length - 2)
+    const space = Math.max(1, Math.min(Math.floor(this.rows() * 0.9), 40) - 4)
     this.offset = Math.min(this.offset, Math.max(0, body.length - space))
     const visible = body.slice(this.offset, this.offset + space)
     const metaAt = visible.findIndex((line) => line.meta)
-    this.metaRow = metaAt >= 0 ? 1 + header.length + 1 + metaAt : -1
+    this.metaRow = metaAt >= 0 ? 2 + metaAt : -1
     const position =
       body.length > space
         ? `${this.offset + 1}–${this.offset + visible.length} of ${body.length} · ↑↓ scroll · `
         : ''
     const keys = entry?.meta?.length ? 'd details · ' : ''
     const lines = [
-      ...header,
-      this.theme.fg('borderMuted', '─'.repeat(inner)),
+      header,
       ...visible.map((line) => line.text),
       this.theme.fg('muted', `${position}${keys}Esc close`),
     ]
@@ -627,7 +680,7 @@ export class SidebarIndicator implements Component {
       `Notifications ${badge ? `${badge} new` : 'none new'}`,
       ...(attention ? ['action needed'] : []),
     ]
-    const text = `◨ ${parts.join(' · ')} · click or /sidebar`
+    const text = `F6 browse · ${parts.join(' · ')}`
     return [truncateToWidth(this.theme.fg(attention ? 'warning' : 'text', text), width)]
   }
 

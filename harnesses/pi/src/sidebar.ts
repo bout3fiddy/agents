@@ -27,6 +27,7 @@ import {
 import {
   chatColumns,
   DetailView,
+  preferredColumns,
   railFits,
   railLimits,
   SidebarFolds,
@@ -55,7 +56,7 @@ export function attachSidebar(
   tui: TUI,
   view: Component,
   visible: (width: number) => boolean,
-  columns = sidebarColumns,
+  columns?: number,
 ) {
   if (!isViewportTUI(tui)) {
     return false
@@ -71,7 +72,13 @@ export function attachSidebar(
   const base = current[baseRoot] ?? current
   const root: Wrapped = new HStack([
     { component: base, basis: 0, grow: 1, shrink: 1, minSize: 20 },
-    { component: view, basis: columns, shrink: 0, visible: (v) => visible(v.width) },
+    ...(columns ? [columns] : [sidebarColumns, 46, railLimits.max]).map((basis) => ({
+      component: view,
+      basis,
+      shrink: 0,
+      visible: (v: { width: number }) =>
+        basis === (columns ?? preferredColumns(v.width)) && visible(v.width),
+    })),
   ])
   root[baseRoot] = base
   tui.setLayoutRoot(root)
@@ -191,17 +198,19 @@ export function registerSidebar(
   let detail: { handle: OverlayHandle; view: DetailView } | undefined
   let drawn = -1
   let failure = ''
-  let rail = sidebarColumns
+  let rail: number | undefined
+  const railWidth = () => rail ?? preferredColumns(tui?.terminal.columns ?? 0)
   let wide = false
   const folds = new SidebarFolds()
   const project = () => (ctx ? basename(ctx.cwd) : 'This project')
   const rows = () => tui?.terminal.rows ?? 24
   const content = () => model.workers().length > 0 || model.notices().length > 0
   const shown = () => preference === 'shown' || (preference === 'auto' && content())
-  const drawerColumns = () => rail + 4
+  const drawerColumns = () => railWidth() + 4
 
   // Idempotent for one width, so the layout and the focus logic agree within a frame.
-  const visible = (columns: number) => shown() && (wide = railFits(columns, rail, wide))
+  const visible = (columns: number) =>
+    shown() && (wide = railFits(columns, rail ?? preferredColumns(columns), wide))
   const sideBySide = () => Boolean(tui && attached(tui) && visible(tui.terminal.columns))
   const focusedComponent = () => (tui as Focus | undefined)?.getFocusedComponent?.() ?? null
 
@@ -234,7 +243,7 @@ export function registerSidebar(
 
   /** Columns the sidebar or its drawer covers at the right edge; the pop-out stays left of it. */
   function panelColumns() {
-    return sideBySide() ? rail : drawer ? drawerColumns() : 0
+    return sideBySide() ? railWidth() : drawer ? drawerColumns() : 0
   }
 
   function leave(forward?: string) {
@@ -381,9 +390,8 @@ export function registerSidebar(
    */
   function resize(context: ExtensionContext, choice: 'wider' | 'narrower' | 'reset') {
     const step = { wider: railLimits.step, narrower: -railLimits.step, reset: 0 }[choice]
-    const next = choice === 'reset' ? sidebarColumns : rail + step
-    rail = Math.max(railLimits.min, Math.min(railLimits.max, next))
-    invariant(rail >= railLimits.min && rail <= railLimits.max, 'The rail width is clamped')
+    const next = railWidth() + step
+    rail = choice === 'reset' ? undefined : Math.max(railLimits.min, Math.min(railLimits.max, next))
 
     if (tui && view && attached(tui)) {
       attachSidebar(tui, view, visible, rail)
@@ -391,8 +399,8 @@ export function registerSidebar(
 
     const limit =
       rail === railLimits.max ? ' (widest)' : rail === railLimits.min ? ' (narrowest)' : ''
-    const fit = `it shows beside the chat from ${chatColumns + rail} terminal columns`
-    context.ui.notify(`Sidebar width ${rail} columns${limit}; ${fit}.`, 'info')
+    const fit = `it shows beside the chat from ${chatColumns + railWidth()} terminal columns`
+    context.ui.notify(`Sidebar width ${railWidth()} columns${limit}; ${fit}.`, 'info')
   }
 
   function mount(context: ExtensionContext) {
@@ -420,6 +428,12 @@ export function registerSidebar(
                   attachSidebar(renderer, current, visible, rail)
                 }
               })
+            }
+
+            // A resize or an empty feed can hide a keyboard-focused rail. Never leave
+            // subsequent arrow keys or typing routed to an invisible component.
+            if (view && focusedComponent() === view && !sideBySide()) {
+              leave()
             }
 
             return indicator.render(width)
@@ -466,6 +480,7 @@ export function registerSidebar(
       context.ui.setWidget('pi-sidebar', undefined)
     }
   })
+  pi.registerShortcut('f6', { description: 'Browse workers and notifications', handler: open })
   pi.registerCommand('sidebar', {
     description:
       'Focus the Workers and Notifications sidebar; workers, notifications, show, hide, ' +

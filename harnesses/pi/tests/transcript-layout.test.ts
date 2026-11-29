@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import {
   AssistantMessageComponent,
+  UserMessageComponent,
   getMarkdownTheme,
   initTheme,
   type Theme,
@@ -19,10 +20,8 @@ import { createHarness } from '../src/extension.ts'
 import {
   bubble,
   bubbleLimit,
-  bubbleMinimum,
   conversationContainers,
   decorate,
-  edgeMarked,
   layoutMinimum,
   rightInset,
   separated,
@@ -131,29 +130,24 @@ function row(view: Screen, text: string) {
 }
 
 /**
- * The sent user turn on screen: its bordered rows, the bubble's columns, and the column where
+ * The sent user turn on screen: its padded rows, the bubble's columns, and the column where
  * its text starts on each row.
  */
 function sentBubble(view: Screen, text: string) {
   const at = locate(view, text)
-  let top = at.y
-
-  while (top > 0 && !view.lines[top]!.includes('╭')) {
-    top--
+  const end = view.lines.findIndex((line, y) => y > at.y && !line.trim())
+  assert.ok(end > at.y)
+  const rows = view.lines.slice(at.y, end)
+  const starts = rows.map(textStart)
+  const caption = view.lines[end + 1]!
+  assert.match(caption.trim(), /^\d\d:\d\d$/)
+  return {
+    bottom: end + 1,
+    left: at.x - 2,
+    right: visibleWidth(caption.trimEnd()) - 1,
+    rows,
+    starts,
   }
-
-  let bottom = at.y
-
-  while (bottom < view.lines.length - 1 && !view.lines[bottom]!.includes('╰')) {
-    bottom++
-  }
-
-  const frame = view.lines[top]!
-  const left = visibleWidth(frame.slice(0, frame.indexOf('╭')))
-  const right = left + visibleWidth(frame.trim()) - 1
-  const rows = view.lines.slice(top + 1, bottom)
-  const starts = rows.map((line) => left + 1 + textStart(line.slice(line.indexOf('│') + 1)))
-  return { top, bottom, left, right, rows, starts }
 }
 
 /** Pi's own rendering of the final answer at the block's width, with nothing of ours applied. */
@@ -218,19 +212,19 @@ test('blocks are prefixed or cropped, never re-wrapped, and keep prompt markers'
   assert.equal(decorate(['', '\x1b_Gf=100;AAAA\x1b\\', '', ''], 0).lines.length, 3)
   assert.deepEqual(decorate(['', ''], 0).lines, [])
 
-  // A user bubble: the textless panel rows go, the border takes their place and the prompt
+  // A user bubble: the textless panel rows go, the padding takes their place and the prompt
   // markers, and the text keeps its styling and wide characters, cropped to its longest row.
   const width = 60
   const user = colour('1', () => bubble(source, width, 1, theme))
   const content = visibleWidth('bold 表🙂')
   const left = width - rightInset - (content + 4)
   assert.equal(user.lines.length, 4)
-  assert.equal(user.lines[0], zoneStart + ' '.repeat(left) + '╭' + '─'.repeat(content + 2) + '╮')
-  assert.ok(user.lines[3]!.startsWith(zoneEnd + ' '.repeat(left) + '╰'), user.lines[3])
+  assert.equal(user.lines[0], zoneStart + ' '.repeat(width - rightInset))
+  assert.equal(user.lines[3], zoneEnd + ' '.repeat(width - rightInset))
   const rows = user.lines.map((line) => stripTerminalSequences(line.replace(zonePrefix, '')))
   assert.deepEqual(rows.slice(1, 3), [
-    ' '.repeat(left) + '│ bold 表🙂 │',
-    ' '.repeat(left) + '│ tail      │',
+    ' '.repeat(left) + '  bold 表🙂  ',
+    ' '.repeat(left) + '  tail       ',
   ])
   assert.ok(user.lines[1]!.includes('\x1b[1mbold'), 'Styling inside the bubble is Pi’s own')
   assert.ok(user.lines.every((line) => visibleWidth(line) === width - rightInset))
@@ -239,12 +233,12 @@ test('blocks are prefixed or cropped, never re-wrapped, and keep prompt markers'
   const long = [' ' + 'x'.repeat(bubbleLimit(160) - 4) + ' ']
   const wide = colour('1', () => bubble(long, 160, 1, theme))
   assert.equal(visibleWidth(wide.lines[1]!), 160 - rightInset)
-  assert.ok(stripTerminalSequences(wide.lines[1]!).startsWith(' '.repeat(160 - 1 - 128) + '│'))
-  assert.ok(bubbleLimit(bubbleMinimum) < bubbleMinimum - textColumn - rightInset)
+  assert.equal(textStart(stripTerminalSequences(wide.lines[1]!)), 161 - bubbleLimit(160))
+  assert.ok(bubbleLimit(40) < 40 - textColumn - rightInset)
 
-  // A narrow chat keeps the rows and marks the right edge; Pi's own panel is untouched.
-  const narrow = colour('1', () => edgeMarked(['', ' hi', ''], 30, theme))
-  assert.deepEqual(narrow.lines.map(stripTerminalSequences), [' hi' + ' '.repeat(26) + '│'])
+  // Narrow panes retain the same left-aligned words.
+  const narrow = colour('1', () => bubble(['', ' hi', ''], 30, 1, theme))
+  assert.equal(stripTerminalSequences(narrow.lines[1]!).trim(), 'hi')
   assert.ok(!separated('tool', 'tool'))
   assert.ok(separated('assistant', 'tool') && separated('tool', 'assistant'))
   assert.ok(separated('user', 'user'))
@@ -256,7 +250,7 @@ test('Pi still mounts the chat and the editor where the layout looks for them', 
   const { session } = await captureSession(
     await realpath(root),
     join(base, 'agent'),
-    [],
+    [createHarness()],
     async () => [],
   )
   const ui = await interactive(session, new VirtualTerminal(100, 30))
@@ -268,6 +262,34 @@ test('Pi still mounts the chat and the editor where the layout looks for them', 
   assert.ok(found, 'Pi moved its chat or editor container')
   assert.equal(found.chat, Reflect.get(ui.mode, 'chatContainer'))
   assert.equal(found.dock, Reflect.get(ui.mode, 'editorContainer'))
+
+  // Entry creation and message send need not coincide. History must use the latter
+  // and must never append the caption to Markdown content.
+  const timestamp = new Date(2020, 5, 1, 8, 7).getTime()
+  const content = 'Check **版本**'
+  const id = session.sessionManager.appendMessage({ role: 'user', content, timestamp })
+  const component = new UserMessageComponent(
+    content,
+    getMarkdownTheme(),
+    1,
+    [],
+    id,
+    new Date(timestamp + 3600000).toISOString(),
+  )
+  found.chat.addChild(component)
+
+  for (const width of [160, 32]) {
+    const lines: string[] = found.chat.render(width).map(stripTerminalSequences)
+    assert.equal(lines.at(-1)?.trim(), '08:07')
+    assert.equal(lines.at(-3)?.trim(), 'Check 版本')
+    assert.equal(visibleWidth(lines.at(-3)!), width - rightInset)
+    t.diagnostic(`Single user bubble, ${width} cells:\n${lines.slice(-4).join('\n')}`)
+  }
+
+  const entry = session.sessionManager.getEntry(id)
+  assert.ok(
+    entry?.type === 'message' && entry.message.role === 'user' && entry.message.content === content,
+  )
 
   // The composer reads the editor's visible row count to find its bottom border.
   const editor = Reflect.get(ui.mode, 'editor') as object
@@ -346,9 +368,15 @@ test('conversation layout in the real fullscreen terminal', { timeout: 90000 }, 
   assert.equal(sent.right, 160 - rightInset - 1, view.text)
   assert.ok(sent.right - sent.left + 1 <= bubbleLimit(160), view.text)
   assert.ok(sent.left > textColumn + 8, 'The bubble keeps clear of the assistant column')
-  assert.equal(sent.rows.length, 4, 'Three lines, the long one wrapped once\n' + view.text)
-  assert.deepEqual(sent.starts, Array(4).fill(sent.left + 2), view.text)
-  assert.match(sent.rows.join('\n'), /This last request[^\n]*\n[^\n]*hundred and sixty columns/)
+  assert.ok(sent.rows.length > typed.length + 1, view.text)
+  assert.deepEqual(sent.starts, Array(sent.rows.length).fill(sent.left + 2), view.text)
+  assert.equal(
+    sent.rows
+      .slice(2)
+      .map((line) => line.trim())
+      .join(' '),
+    wrapping,
+  )
 
   // Assistant prose and tool rows start at the text column.
   const prose = row(view, opening)
@@ -383,9 +411,12 @@ test('conversation layout in the real fullscreen terminal', { timeout: 90000 }, 
   const chat = Reflect.get(ui.mode, 'chatContainer') as Container
   const document = chat.render(160)
   const zone = document.findIndex((line) => line.startsWith('\x1b]133;A'))
-  assert.ok(document[zone]!.includes('╭') && document[zone + 1]!.includes('Please'))
+  assert.ok(zone >= 0 && document[zone + 1]!.includes('Please'))
   const zoneEnd = document.findIndex((line) => line.startsWith('\x1b]133;B'))
-  assert.ok(zoneEnd > zone + 1 && document[zoneEnd]!.includes('╰'), 'The turn ends at its border')
+  assert.ok(
+    zoneEnd > zone + 1 && !stripTerminalSequences(document[zoneEnd]!).trim(),
+    'The turn ends at its bottom padding',
+  )
   assert.equal(chat.render(160), document, 'An unchanged frame is reused')
 
   // A split terminal: same conversation, narrower chat, same column and grouping rules.
@@ -403,23 +434,26 @@ test('conversation layout in the real fullscreen terminal', { timeout: 90000 }, 
   assert.equal(row(view, 'project search').y, row(view, 'project read').y + 1, view.text)
   sameAnswer(view, 80)
 
-  // A narrow pane keeps the speakers apart with a bar at the message's right edge.
-  terminal.setSize(bubbleMinimum - 8, 60)
-  view = await ui.until('compact', (v) => !v.text.includes('╭'))
+  // A narrow pane keeps padding without spending cells on a border.
+  terminal.setSize(32, 60)
+  view = await ui.until('compact', (v) => v.lines.every((line) => visibleWidth(line) <= 32))
   show('compact terminal of 32 columns', view)
   const compact = row(view, 'Please')
-  assert.equal(compact.line.trimEnd().at(-1), '│', view.text)
-  assert.equal(visibleWidth(compact.line.trimEnd()), bubbleMinimum - 8, view.text)
+  assert.ok(compact.x > textColumn && !compact.line.includes('│'), view.text)
   assert.equal(row(view, 'I will read').x, textColumn, view.text)
 
-  // Below the minimum width Pi's own layout returns: no decoration, nothing lost.
+  // Below the composer's minimum width, user content still wraps with a caption.
   terminal.setSize(layoutMinimum - 2, 60)
   view = await ui.until('narrow', (v) => v.lines.every((line) => visibleWidth(line) <= 22))
   show('narrow terminal of 22 columns', view)
   assert.ok(!view.text.includes('╭'), view.text)
+  assert.ok(
+    view.lines.some((line) => /^\d\d:\d\d$/.test(line.trim())),
+    view.text,
+  )
   assert.notEqual(row(view, 'columns.').line.trimEnd().at(-1), '│', view.text)
   terminal.setSize(160, 60)
-  view = await ui.until('wide again', (v) => v.text.includes('│ Please'))
+  view = await ui.until('wide again', (v) => v.text.includes(typed[0]!))
 
   // Clicking a tool row still opens its details; clicking it again folds them.
   const tool = row(view, 'project read')
@@ -449,8 +483,7 @@ test('conversation layout in the real fullscreen terminal', { timeout: 90000 }, 
   assert.equal(textStart(view.lines[restored]!), textColumn, view.text)
   assert.equal(textStart(view.lines[restored + 1]!), textColumn, view.text)
 
-  // The bubble's border is drawn in a muted theme colour. Under NO_COLOR the harness adds no
-  // styling: the border is plain and the words are unchanged.
+  // Turning off the harness fill does not change the placement of any words.
   const turnRow = (value: string | undefined) =>
     colour(value, () => {
       chat.invalidate()
@@ -461,9 +494,8 @@ test('conversation layout in the real fullscreen terminal', { timeout: 90000 }, 
     })
   const coloured = turnRow(undefined)
   const monochrome = turnRow('1')
-  const border = coloured.indexOf('│')
-  assert.ok(coloured.slice(0, border).includes('\x1b['), 'The border is styled')
-  assert.match(monochrome, /^ +│/, JSON.stringify(monochrome))
+  assert.ok(coloured.trimStart().startsWith('\x1b['), 'The leading padding is styled')
+  assert.ok(monochrome.indexOf('\x1b[') > coloured.indexOf('\x1b['))
   assert.equal(stripTerminalSequences(monochrome), stripTerminalSequences(coloured))
 
   // Shutdown restores Pi's own containers.
@@ -472,7 +504,33 @@ test('conversation layout in the real fullscreen terminal', { timeout: 90000 }, 
   assert.ok(found && !Object.hasOwn(found.chat, 'render') && !Object.hasOwn(found.dock, 'render'))
 })
 
-test('NO_COLOR keeps the bubble and edge bar as plain glyphs', () => {
+test('bubble background spans every cell across embedded resets, including both gutters', () => {
+  const fill = '\x1b[44m'
+  const theme = { getBgAnsi: () => fill } as unknown as Theme
+  const source = [' foo\x1b[0m表\x1b[49mbar', ' short']
+  const { lines } = colour(undefined, () => bubble(source, 60, 1, theme))
+  const style = new RegExp(`(${String.fromCharCode(27)}\\[\\d*m)`)
+
+  for (const line of lines) {
+    const start = line.indexOf(fill)
+    assert.equal(start, 60 - rightInset - 12)
+
+    // Each printable cell must see blue as its active background. Ignore the OSC link close.
+    let painted = false
+
+    for (const part of line.slice(start).replaceAll('\x1b]8;;\x07', '').split(style)) {
+      if (part.startsWith('\x1b[')) {
+        painted = part === fill
+      } else if (part) {
+        assert.ok(painted, `Unpainted cells: ${JSON.stringify(part)}`)
+      }
+    }
+
+    assert.equal(painted, false, 'No background leaks into the chat')
+  }
+})
+
+test('NO_COLOR adds no styling to the fitted rows', () => {
   const theme = {
     bg: () => assert.fail('No harness background under NO_COLOR'),
     fg: () => assert.fail('No harness colour under NO_COLOR'),
@@ -480,11 +538,9 @@ test('NO_COLOR keeps the bubble and edge bar as plain glyphs', () => {
   const { lines } = colour('1', () => bubble([' hello', ' world'], 50, 1, theme))
   const left = ' '.repeat(50 - rightInset - 9)
   assert.deepEqual(lines.map(stripTerminalSequences), [
-    left + '╭───────╮',
-    left + '│ hello │',
-    left + '│ world │',
-    left + '╰───────╯',
+    left + ' '.repeat(9),
+    left + '  hello  ',
+    left + '  world  ',
+    left + ' '.repeat(9),
   ])
-  const marked = colour('1', () => edgeMarked([' hello'], 30, theme).lines)
-  assert.deepEqual(marked.map(stripTerminalSequences), [' hello' + ' '.repeat(23) + '│'])
 })
