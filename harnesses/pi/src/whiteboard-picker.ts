@@ -1,6 +1,6 @@
+import { boardInstructions } from './whiteboard-directives.ts'
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent'
 import {
-  AttachDeliveryInFlight,
   AttachNeedsInspection,
   boardId,
   object,
@@ -55,16 +55,14 @@ function count(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
-// Undefined means the older native CLI. A partial or malformed summary grants no authority.
+// A partial or malformed summary grants no authority.
 function deliveries(data: BoardReply, target: string, leave: string | null) {
-  if (!('deliveries' in data) && !('recovery' in data)) {
-    return undefined
-  }
-
-  const { deliveries: rows, recovery } = data
+  const { deliveries: rows, recovery, interrupted } = data
   const sessions = leave === null ? [target] : [target, leave]
 
   if (
+    !Array.isArray(interrupted) ||
+    interrupted.length > 128 ||
     !Array.isArray(rows) ||
     rows.length !== sessions.length ||
     leave === target ||
@@ -74,7 +72,7 @@ function deliveries(data: BoardReply, target: string, leave: string | null) {
   }
 
   const summary: string[] = []
-  let exposed = false
+  const exposed = new Map<string, number>()
 
   for (const [index, session] of sessions.entries()) {
     const row: unknown = rows[index]
@@ -90,14 +88,44 @@ function deliveries(data: BoardReply, target: string, leave: string | null) {
       return invalid()
     }
 
-    exposed ||= row.queued > 0 || row.received > 0 || row.working > 0
+    exposed.set(`${session}/queued`, row.queued)
+    exposed.set(`${session}/received`, row.received)
+    exposed.set(`${session}/working`, row.working)
+
     summary.push(
       `Board ${session}: ${row.unpolled} unpolled, ${row.queued} exposed queued, ` +
         `${row.received} received, ${row.working} working.`,
     )
   }
 
-  if (recovery !== null && !exposed) {
+  const ids = new Set<string>()
+
+  for (const entry of interrupted) {
+    if (
+      !object(entry) ||
+      !boardId(entry.session) ||
+      Object.keys(entry).length !== 3 ||
+      typeof entry.id !== 'string' ||
+      !/^[0-9a-f-]{36}$/.test(entry.id) ||
+      typeof entry.state !== 'string'
+    ) {
+      return invalid()
+    }
+
+    const key = `${entry.session}/${entry.state}`
+    const id = `${entry.session}/${entry.id}`
+    const remaining = exposed.get(key)
+
+    if (!remaining || ids.has(id)) {
+      return invalid()
+    }
+
+    exposed.set(key, remaining - 1)
+    ids.add(id)
+    summary.push(`Interrupt ${entry.id} (${entry.state}) on board ${entry.session}.`)
+  }
+
+  if ((recovery !== null) !== ids.size > 0 || [...exposed.values()].some((n) => n !== 0)) {
     return invalid()
   }
 
@@ -107,6 +135,7 @@ function deliveries(data: BoardReply, target: string, leave: string | null) {
 function inspection(data: BoardReply, target: string) {
   if (
     data.code !== 'inspected' ||
+    data.workflow_version !== 1 ||
     data.session !== target ||
     typeof data.revision !== 'string' ||
     !/^[0-9a-f]{64}$/.test(data.revision) ||
@@ -117,22 +146,27 @@ function inspection(data: BoardReply, target: string) {
     return invalid()
   }
 
-  const args = ['--revision', data.revision]
+  const args = [
+    '--revision',
+    data.revision,
+    '--leave',
+    data.leave ?? '~',
+    '--displace',
+    data.displace ?? '~',
+  ]
   const consequences: string[] = []
 
   if (data.leave !== null) {
-    args.push('--leave', data.leave)
     consequences.push(`Leave board ${data.leave}.`)
   }
 
   if (data.displace !== null) {
-    args.push('--displace', data.displace)
     consequences.push(`Displace owner ${data.displace} from board ${target}.`)
   }
 
   const delivery = deliveries(data, target, data.leave)
 
-  if (delivery?.recovery) {
+  if (delivery.recovery) {
     consequences.push(
       ...delivery.summary,
       'Exposed requests will remain in chat as interrupted, not answered or replayed.',
@@ -148,7 +182,7 @@ export async function pickExisting(
   open: typeof openBoardEndpoint,
   owner: string,
   signal: AbortSignal,
-  pauseListener: () => (() => void) | undefined,
+  pauseListener: () => Promise<() => void> | undefined,
 ) {
   function current() {
     signal.throwIfAborted()
@@ -180,6 +214,8 @@ export async function pickExisting(
 
   const endpoint = await open(ctx.cwd, owner, undefined, target)
 
+  const instructions = await boardInstructions(endpoint, signal)
+
   // A stale or missing receipt permits one new inspection, never a replay of old authority.
   for (let attempt = 0; attempt < 2; attempt++) {
     current()
@@ -189,7 +225,7 @@ export async function pickExisting(
     )
     current()
 
-    const title = delivery?.recovery
+    const title = delivery.recovery
       ? `Interrupt deliveries and attach board ${target}?`
       : `Attach board ${target}?`
 
@@ -206,29 +242,24 @@ export async function pickExisting(
 
     current()
 
-    if (delivery?.recovery) {
-      args.push('--interrupt', delivery.recovery)
-    }
+    args.push('--interrupt', delivery.recovery ?? '~')
 
-    const resume = pauseListener()
+    const resume = await pauseListener()
 
     try {
+      current()
       await endpoint.run('attach', args, signal)
       current()
-      return { endpoint, link: { owner, session: target, mode: 'native' as const } }
+      return { endpoint, instructions, link: { owner, session: target, mode: 'native' as const } }
     } catch (error) {
-      if (
-        !(error instanceof AttachNeedsInspection) ||
-        attempt > 0 ||
-        (error instanceof AttachDeliveryInFlight && !delivery)
-      ) {
+      resume?.()
+
+      if (!(error instanceof AttachNeedsInspection) || attempt > 0) {
         throw error
       }
 
       current()
       ctx.ui.notify(`${error.message} Inspecting the same board again.`, 'warning')
-    } finally {
-      resume?.()
     }
   }
 }

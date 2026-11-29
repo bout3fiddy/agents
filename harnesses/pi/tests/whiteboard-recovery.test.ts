@@ -9,6 +9,49 @@ import { FixtureBoard, ManualClock } from './whiteboard-support.ts'
 
 const seed = Number(process.env.PI_WHITEBOARD_SEED ?? 0x5eed)
 
+test('a replay does not repeat prior-owner work or acknowledge it for that owner', async (t) => {
+  const { root, base } = await fixture()
+  const board = new FixtureBoard()
+  const clock = new ManualClock()
+  const turns: string[] = []
+  const { session, runtime } = await captureSession(
+    root,
+    base,
+    [(pi) => registerWhiteboard(pi, board.open, clock)],
+    async (context) => {
+      turns.push(JSON.stringify(context.messages.at(-1)?.content))
+      return [{ type: 'text', text: 'Seen.' }]
+    },
+  )
+  t.after(async () => {
+    await session.dispose()
+    await runtime.settleCredentialWrites()
+    await rm(base, { recursive: true, force: true })
+  })
+  await session.prompt('Before transfer')
+  session.sessionManager.appendCustomMessageEntry(boardMessage, 'Old receipt', true, {
+    owner: 'previous-owner',
+    session: board.session,
+    ids: ['prior'],
+    time: 0,
+  })
+  board.add('prior')
+  board.add('in-progress')
+  board.events[1]!.state = 'working'
+  board.add('new-id')
+  await session.prompt('/start_whiteboard')
+  await clock.tick()
+  await session.waitForIdle()
+  await clock.tick()
+  assert.equal(turns.length, 2)
+  assert.match(turns[1]!, /new-id/)
+  assert.doesNotMatch(turns[1]!, /prior|in-progress/)
+  assert.deepEqual(
+    board.calls.filter((c) => c.command === 'ack').map((c) => c.args[1]),
+    ['new-id'],
+  )
+})
+
 test(`whiteboard recovery schedule, seed ${seed}`, async (t) => {
   const { root, base } = await fixture()
   const board = new FixtureBoard()
@@ -40,14 +83,9 @@ test(`whiteboard recovery schedule, seed ${seed}`, async (t) => {
           : [],
       )
   await session.prompt('/start_whiteboard')
-  let failPoll = false
   let failReceipt = false
   const premature: string[] = []
   board.before = async (command, args) => {
-    if (command === 'poll' && failPoll) {
-      throw new Error('Daemon unavailable')
-    }
-
     if (command === 'ack') {
       if (!batches().some((batch) => batch.ids.includes(args[1]!))) {
         premature.push(args[1]!)
@@ -62,7 +100,7 @@ test(`whiteboard recovery schedule, seed ${seed}`, async (t) => {
   // Escaped gap: this schedule also appended a retired host-work pause entry that nothing reads
   // any more, and asserted it suppressed wakes. Only the default seed avoided that coincidence.
   for (let tick = 0; tick < 24; tick++) {
-    failPoll = next() % 6 === 0
+    board.connected = next() % 6 !== 0
     failReceipt = next() % 4 === 0
 
     if (next() % 4 === 0) {
@@ -75,16 +113,21 @@ test(`whiteboard recovery schedule, seed ${seed}`, async (t) => {
       shape === 2 ? undefined : shape ? 'A note' : 'A private question',
       shape ? undefined : false,
     )
-    const count = batches().length
+
+    if (board.connected) {
+      board.replay()
+    }
+
     await clock.tick()
     await session.waitForIdle()
 
-    if (failPoll) {
-      assert.equal(batches().length, count)
+    if (!board.connected) {
+      assert.ok(!batches().some((batch) => batch.ids.includes(`event-${tick}`)))
     }
   }
 
-  failPoll = false
+  board.connected = true
+  board.replay()
   failReceipt = false
 
   for (let tick = 0; tick < 8; tick++) {

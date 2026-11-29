@@ -71,7 +71,8 @@ test('include_sketch is preserved, defaults to a sketch request and is validated
 
   assert.equal(parse({})?.include_sketch, true)
   assert.equal(parse({ include_sketch: true })?.include_sketch, true)
-  assert.deepEqual(parse({ include_sketch: false }), { ...request, include_sketch: false })
+  const { sketch_hash: _hash, ...words } = request
+  assert.deepEqual(parse({ include_sketch: false }), { ...words, include_sketch: false })
 
   // An older journal row without a request ID may still say it carries the sketch.
   const { request_id: _id, text: _text, ...row } = request

@@ -15,11 +15,12 @@ import type { Context } from '@earendil-works/pi-ai'
 import type { ExtensionUIContext } from '@earendil-works/pi-coding-agent'
 import { invariant } from '../src/invariant.ts'
 import { BoardCommandFailed, object, openBoardEndpoint } from '../src/whiteboard-cli.ts'
+import { listenerFailure } from '../src/whiteboard-listener.ts'
 import { editReceipt, editRequest, nativeScene } from '../src/whiteboard-native.ts'
-import { parseLink, parsePoll, type BoardLink } from '../src/whiteboard-protocol.ts'
+import { parseLink, parsePoll, streamEvent, type BoardLink } from '../src/whiteboard-protocol.ts'
 import { registerWhiteboard } from '../src/whiteboard.ts'
 import { captureSession } from './session-support.ts'
-import { ManualClock } from './whiteboard-support.ts'
+import { gate, ManualClock } from './whiteboard-support.ts'
 
 const execute = promisify(execFile)
 const bin = process.env.PI_WHITEBOARD_BIN
@@ -148,6 +149,28 @@ async function nativeJourney() {
     parseLink(await endpoint.run('link', ['--native'], signal), owner, endpoint.binding)
   const { link: board, draw } = await link()
   assert.deepEqual((await link()).link, board, 'A native relink reopens the same board')
+  const timedOut = await execute(
+    bin!,
+    [
+      'whiteboard-listen',
+      '--binding',
+      endpoint.binding,
+      '--jsonl',
+      '--once',
+      '--timeout-ms',
+      '100',
+    ],
+    { cwd: project, timeout: 10000, maxBuffer: 4096 },
+  ).then(
+    () => false,
+    (error: unknown) =>
+      object(error) &&
+      error.code === 2 &&
+      error.stdout === '' &&
+      typeof error.stderr === 'string' &&
+      error.stderr.includes('listen_timeout'),
+  )
+  assert.ok(timedOut, 'Silent one-shot listener reports listen_timeout with exit 2')
   assert.equal(parsePoll(await endpoint.run('poll', [], signal), board).mode, 'native')
 
   const read = async () => {
@@ -348,6 +371,7 @@ function answerWake(message: string, sent: SendReceipt) {
   assert.ok(event.text === sent.note, 'The listener delivered the expected note')
   assert.equal(event.state, 'queued')
   assert.equal(event.include_sketch, false)
+  assert.ok(!('sketch_hash' in event), 'Words-only listener row contains no sketch hash')
   const messageText = sent.note === queuedNote ? queuedAnswer : nextAnswer
   return { action: 'ack', event: sent.id, state: 'updated', message: messageText }
 }
@@ -368,10 +392,66 @@ async function sessionJourney(
   const clock = new ManualClock()
   const results: { isError: boolean; text: string }[] = []
   let sent: SendReceipt | undefined
+  let arrived = gate()
+  let streamError: string | undefined
+  const queued = new Set<string>()
+  const observed: typeof openBoardEndpoint = async (...args) => {
+    const endpoint = await openBoardEndpoint(...args)
+    return {
+      ...endpoint,
+      listen: async (cancel, consume) => {
+        try {
+          await endpoint.listen(cancel, (row) => {
+            consume(row)
+
+            if (object(row) && row.state === 'queued' && typeof row.id === 'string') {
+              assert.ok(queued.size < 8, 'Unexpected stream backlog in disposable journey')
+              queued.add(row.id)
+              arrived.release()
+            }
+          })
+        } catch (error) {
+          streamError = listenerFailure(error)
+          throw error
+        } finally {
+          if (!cancel.aborted) {
+            streamError ??= 'Unexpected listener EOF'
+            arrived.release()
+          }
+        }
+      },
+    }
+  }
+
+  async function deliver() {
+    assert.ok(sent)
+    const id = sent.id
+    let timeout: NodeJS.Timeout | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      timeout = setTimeout(
+        () => reject(new Error('Timed out waiting for the sent board row')),
+        15000,
+      )
+    })
+
+    try {
+      while (!queued.has(id)) {
+        assert.equal(streamError, undefined, 'Listener failed before delivery: ' + streamError)
+        await Promise.race([deadline, arrived.wait])
+        arrived = gate()
+      }
+
+      await clock.tick()
+      await session.waitForIdle()
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+
   const { session, runtime } = await captureSession(
     project,
     agent,
-    [(pi) => registerWhiteboard(pi, openBoardEndpoint, clock)],
+    [(pi) => registerWhiteboard(pi, observed, clock)],
     async (context) => {
       const last = context.messages.at(-1)
 
@@ -416,8 +496,7 @@ async function sessionJourney(
       assert.equal(confirmations, 2, 'Stale recovery required fresh consent')
       await target.checkInterruption()
       sent = target.unpolled()
-      await clock.tick()
-      await session.waitForIdle()
+      await deliver()
     }
 
     await session.prompt('Use the board')
@@ -426,12 +505,13 @@ async function sessionJourney(
     if (target) {
       sent = await target.send()
       clock.time += 5000
-      await clock.tick()
-      await session.waitForIdle()
+      await deliver()
     }
 
+    assert.equal(streamError, undefined, 'Active native listener must remain available')
     return { results, errors, owner: session.sessionManager.getSessionId(), sent }
   } finally {
+    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
     await session.dispose()
     await runtime.settleCredentialWrites()
   }
@@ -494,7 +574,16 @@ async function raceFor(board: BoardLink) {
       assert.equal(reply.leave, null)
       assert.equal(reply.displace, board.owner)
       assert.ok(typeof reply.revision === 'string' && /^[a-f0-9]{64}$/.test(reply.revision))
-      const args = ['--revision', reply.revision, '--displace', board.owner]
+      const args = [
+        '--revision',
+        reply.revision,
+        '--leave',
+        '~',
+        '--displace',
+        board.owner,
+        '--interrupt',
+        '~',
+      ]
       return { owner, endpoint, attach: () => endpoint.run('attach', args, signal) }
     }),
   )
@@ -587,6 +676,61 @@ async function resumeNative(native: Awaited<ReturnType<typeof nativeJourney>>) {
   assert.ok(reopened.draw === native.draw, 'The same iPad URL still opens the board')
   const status = parsePoll(await endpoint.run('poll', [], signal), reopened.link)
   assert.deepEqual(status.events, [], 'The new owner finished the paired request')
+  await displaceListener(endpoint, reopened.link, client)
+}
+
+// A second CLI can authorize takeover independently while the old listener is still running.
+async function displaceListener(
+  endpoint: Awaited<ReturnType<typeof openBoardEndpoint>>,
+  link: BoardLink,
+  client: Awaited<ReturnType<typeof pairClient>>,
+) {
+  const received = gate()
+  const stop = new AbortController()
+  const cancel = AbortSignal.any([stop.signal, AbortSignal.timeout(15000)])
+  const ids: string[] = []
+  const closed = endpoint
+    .listen(cancel, (row) => {
+      const event = streamEvent(row, link)
+
+      if (event.state === 'queued') {
+        assert.ok(ids.length < 2, 'Expected only the pre-transfer request')
+        ids.push(event.id)
+        received.release()
+      }
+    })
+    .then(
+      () => false,
+      (error: unknown) =>
+        error instanceof Error && error.message.startsWith('Whiteboard listener refused'),
+    )
+
+  try {
+    const sent = await client.send('Pre-transfer listener check')
+    await Promise.race([received.wait, closed])
+    assert.deepEqual(ids, [sent.id], 'The displaced listener was live')
+    await endpoint.run('ack', ['--event', sent.id, '--state', 'received'], cancel)
+    await endpoint.run(
+      'ack',
+      ['--event', sent.id, '--state', 'updated', '--message', 'Received before takeover.'],
+      cancel,
+    )
+    const winner = await raceFor(link)
+    assert.ok((await closed) && !cancel.aborted, 'Takeover ends the old listener, not a timeout')
+    const fresh = await client.send('New owner alone')
+    const status = parsePoll(await winner.endpoint.run('poll', [], signal), {
+      ...link,
+      owner: winner.owner,
+    })
+    assert.deepEqual(
+      status.events.map((event) => event.id),
+      [fresh.id],
+    )
+    assert.deepEqual(ids, [sent.id])
+  } finally {
+    stop.abort()
+    await closed
+  }
 }
 
 // The CLI owns the opaque binding format. A private but unreadable binding is not an invitation

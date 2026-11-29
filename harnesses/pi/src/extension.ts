@@ -60,7 +60,6 @@ function register(pi: ExtensionAPI, options: HarnessOptions): void {
   const sidebar = registerSidebar(pi, board)
   registerWorkers(pi, workerWindow, sidebar)
   registerGitHubRunWatch(pi)
-  registerWhiteboard(pi)
   const buildTurn: BuildTurn = {}
   const decidingBuild = () => buildTurn.request !== undefined
   registerHandoffs(pi, options.handoffs, buildTurn, board)
@@ -117,6 +116,9 @@ function register(pi: ExtensionAPI, options: HarnessOptions): void {
       ].join('\n\n'),
     }
   })
+
+  // Board-owned directions extend the selected host prompt only while attached.
+  registerWhiteboard(pi)
 
   pi.on('tool_call', async (event) => {
     const [role] = await orchestratorPolicy

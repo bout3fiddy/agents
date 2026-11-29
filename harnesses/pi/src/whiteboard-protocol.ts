@@ -16,7 +16,7 @@ export interface BoardEvent {
   text?: string
   kind: 'sketch_notify'
   include_sketch: boolean
-  sketch_hash: string
+  sketch_hash?: string
   created_at_ms: number
   state: (typeof states)[number]
 }
@@ -123,7 +123,7 @@ function parseEvent(row: unknown): BoardEvent {
     row.kind !== 'sketch_notify' ||
     ('include_sketch' in row && typeof row.include_sketch !== 'boolean') ||
     !states.some((state) => state === row.state) ||
-    !identifier(row.sketch_hash) ||
+    (row.include_sketch !== false && !identifier(row.sketch_hash)) ||
     !counter(row.created_at_ms)
   ) {
     return invalid()
@@ -135,7 +135,7 @@ function parseEvent(row: unknown): BoardEvent {
     include_sketch: row.include_sketch !== false,
     state: row.state as BoardEvent['state'],
     created_at_ms: row.created_at_ms,
-    sketch_hash: row.sketch_hash,
+    ...(row.include_sketch !== false && { sketch_hash: row.sketch_hash as string }),
   }
 
   // Pre-composer journal entries may lack a request ID, but can never carry text.
@@ -156,6 +156,20 @@ function parseEvent(row: unknown): BoardEvent {
   }
 
   return event
+}
+
+export function streamEvent(row: unknown, link: BoardLink) {
+  if (
+    !object(row) ||
+    row.protocol !== boardProtocol ||
+    row.owner !== link.owner ||
+    row.session !== link.session ||
+    (row.include_sketch === false && 'sketch_hash' in row)
+  ) {
+    return invalid()
+  }
+
+  return parseEvent(row)
 }
 
 export function parsePoll(data: BoardReply, link: BoardLink) {

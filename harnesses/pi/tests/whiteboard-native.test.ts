@@ -387,7 +387,10 @@ test('a new board is native: scene, atomic edit and the unknown-outcome retry ru
     }
   }
   await session.prompt('/start_whiteboard')
-  assert.deepEqual(board.calls, [{ command: 'link', args: ['--native'] }])
+  assert.deepEqual(board.calls, [
+    { command: 'directives', args: [] },
+    { command: 'link', args: ['--native'] },
+  ])
   const owner = session.sessionManager.getSessionId()
   assert.deepEqual(linkEntries(session), [{ owner, session: 'board-1', mode: 'native' }])
   await session.prompt('Draw on the native board')
@@ -519,12 +522,17 @@ test('an unrecorded binding is never retried without native confirmation', async
   assert.match(notices.at(-1)!, /Usage: \/start_whiteboard \[native\]/)
 
   // Only the CLI can validate an opaque binding. Its refusal is final.
-  board.before = async () => {
-    throw new BoardCommandFailed('This board is not native.', true)
+  board.before = async (command) => {
+    if (command === 'link') {
+      throw new BoardCommandFailed('This board is not native.', true)
+    }
   }
   await session.prompt('/start_whiteboard')
   assert.match(notices.at(-1)!, /not native/)
-  assert.deepEqual(board.calls, [{ command: 'link', args: ['--native'] }])
+  assert.deepEqual(board.calls, [
+    { command: 'directives', args: [] },
+    { command: 'link', args: ['--native'] },
+  ])
   assert.deepEqual(linkEntries(session), [])
   assert.equal(await readFile(board.binding, 'utf8'), 'private')
 })

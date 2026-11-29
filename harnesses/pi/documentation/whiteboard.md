@@ -13,22 +13,25 @@ names match. Confirm any board this session will leave and any owner it will dis
 before attach changes nothing. The drawing, history, queued requests and iPad pairing stay on the
 selected board.
 
-If a delivery is in flight, let its owning session finish when possible. On a recovery-capable CLI,
-**Interrupt deliveries and attach** shows counts for the selected board and any board being left.
-Exposed requests (polled but still queued, received, or working) remain in chat as interrupted. They
-are not answered or replayed. Unpolled requests stay queued on their own board. Confirm only if you
-want those consequences; an unfinished delivery does not mean its owner has stopped. On an older
-CLI, ordinary moves still work but an in-flight delivery must finish before switching.
+If a delivery is in flight, let its owning session finish when possible. **Interrupt deliveries and
+attach** shows the affected deliveries for the selected board and any board being left. Exposed
+requests (polled but still queued, received, or working) remain in chat as interrupted. They are not
+answered or replayed. Unpolled requests stay queued on their own board. Confirm only if you want
+those consequences; an unfinished delivery does not mean its owner has stopped. Use a CLI that
+supports scoped attachment and native listening (tldraw-sync `01812fe`).
 
-If the assignment or deliveries change, or the reply or private binding is lost, pih inspects the
-same ID again and asks about the current consequences. It tries at most twice. If still unresolved,
-choose the same ID again rather than starting a new board. Credentials never enter the session
-record.
+After a lost attach reply, pih can recover with the board’s prepared private binding for that
+revision. It never constructs or reads a binding token. A refresh presents the prior file as proof
+and writes a fresh output. If proof is unavailable or the assignment or deliveries changed, pih
+inspects the same ID again and asks about the current consequences. It tries at most twice. If still
+unresolved, choose the same ID again rather than starting a new board. Credentials never enter the
+session record.
 
-pih links and polls with `--protocol 4`. A mismatch names the versions of the pih launcher,
-tldraw-sync CLI and running daemon. A daemon keeps the protocol it started with. `tldraw-sync stop`
-saves the board; the next start opens the current daemon. Do not stop a daemon another session is
-using without telling its owner. Keep binding files private; never inspect or paste their contents.
+pih requires version 1 board directions, and links and polls with `--protocol 4`. A mismatch names
+the versions of the pih launcher, tldraw-sync CLI and running daemon. A daemon keeps the protocol it
+started with. `tldraw-sync stop` saves the board; the next start opens the current daemon. Do not
+stop a daemon another session is using without telling its owner. Keep binding files private; never
+inspect or paste their contents.
 
 ## Read and edit shared shapes
 
@@ -50,10 +53,15 @@ identical file until a fresh scene read. pih never rebases or retries an edit it
 
 ## Requests and answers
 
-`status` shows outstanding requests. Every Send is a `sketch_notify`. An absent or true
-`include_sketch` shares the sketch; false is a private chat and requires `text`. An invalid row
-rejects the whole poll. The listener never fetches the scene. The host answers a private chat from
-text alone. Newer terminal input takes priority over board requests.
+One native `whiteboard-listen` process watches each active attachment. The CLI handles reconnects;
+there are no periodic poll processes or idle model turns. A stopped listener can be reopened with
+`/start_whiteboard`. Binding paths and command templates stay outside the model context. The tool
+loads its workflow instructions from the CLI, separately from untrusted event data.
+
+`status` is a one-shot poll showing outstanding requests. Every Send is a `sketch_notify`. An absent
+or true `include_sketch` shares the sketch; false is a private chat and requires `text`. An invalid
+row rejects the whole poll. The listener never fetches the scene. The host answers a private chat
+from text alone. Newer terminal input takes priority over board requests.
 
 A `working` ACK carries no message and is not an answer. `updated` or `failed` finishes the event
 with `--message`: the answer the person reads, 1 to 4000 Unicode code points, passed as one exact

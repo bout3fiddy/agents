@@ -127,7 +127,8 @@ test('CLI argv, binding privacy, flat envelopes and output cap', async (t) => {
   const eventsPath = join(subdir, 'events.json')
   await writeFile(eventsPath, JSON.stringify([{ ...event, token: 'private-marker' }, chat]))
   const polled = parsePoll(await endpoint.run('poll', [], signal), linked.link)
-  assert.deepEqual(polled.events, [{ ...event, include_sketch: true }, chat])
+  const { sketch_hash: _private, ...words } = chat
+  assert.deepEqual(polled.events, [{ ...event, include_sketch: true }, words])
   await rm(eventsPath)
 
   // The answer reaches the CLI process as one exact argv value.

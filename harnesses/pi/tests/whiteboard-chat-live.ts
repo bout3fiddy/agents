@@ -115,7 +115,7 @@ console.log(
     `Waiting up to ${waitLimitMs / 60000} minutes.`,
 )
 
-// Bounded wait for the person to send; the listener itself polls every two seconds.
+// Bounded wait for the person to send; the native listener stays open while idle.
 for (let waited = 0; !progress.finished; waited += 1000) {
   assert.ok(waited < waitLimitMs, 'No private chat arrived in time')
   assert.deepEqual(errors, [], 'The listener reported an error')
@@ -138,7 +138,7 @@ assert.match(answers[2]!.text, /not outstanding on this board/)
 const status = results.find((r) => r.action.action === 'status')
 assert.ok(status && !status.isError && !status.text.includes(JSON.stringify(chatId)))
 assert.deepEqual(
-  commands.filter((c) => !['link', 'poll', 'ack'].includes(c)),
+  commands.filter((c) => !['directives', 'link', 'poll', 'ack'].includes(c)),
   [],
   'A private chat never reads the scene or the sketch, and writes nothing',
 )

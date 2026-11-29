@@ -287,7 +287,52 @@ test('a sibling branch cannot answer a request delivered on another branch', asy
   assert.equal(board.events[0]?.state, 'working')
 })
 
-test('tree change cancels in-flight polls without a stale wake or ACK', async (t) => {
+test('dispose during a receipt drains the stream without a stale wake', async (t) => {
+  const { root, base } = await fixture()
+  const board = new FixtureBoard()
+  const clock = new ManualClock()
+  const receiving = gate()
+  const release = gate()
+  let turns = 0
+  const { session, runtime } = await captureSession(
+    root,
+    base,
+    [(pi) => registerWhiteboard(pi, board.open, clock)],
+    async () => {
+      turns++
+      return done
+    },
+  )
+  t.after(async () => {
+    release.release()
+    session.dispose()
+    await runtime.settleCredentialWrites()
+    await rm(base, { recursive: true, force: true })
+  })
+  await session.prompt('Before linking')
+  await session.prompt('/start_whiteboard')
+  board.add('first')
+  await clock.tick()
+  await session.waitForIdle()
+  assert.equal(turns, 2)
+  board.before = async (command) => {
+    assert.equal(command, 'ack')
+    receiving.release()
+    await release.wait
+  }
+  const tick = clock.tick()
+  await receiving.wait
+  board.add('second')
+  session.dispose()
+  release.release()
+  await tick
+  assert.equal(board.stream, undefined)
+  assert.equal(clock.delay, undefined)
+  assert.equal(turns, 2)
+  assert.equal(board.events[1]!.state, 'queued')
+})
+
+test('tree change cancels the listener without a stale wake or ACK', async (t) => {
   const { root, base } = await fixture()
   const board = new FixtureBoard()
   const clock = new ManualClock()
@@ -323,21 +368,12 @@ test('tree change cancels in-flight polls without a stale wake or ACK', async (t
 
   assert.equal(steps, 2, 'A sibling branch must not wake again for an already delivered event')
   board.add('stale')
-  const entered = gate()
-  const release = gate()
-  let active: AbortSignal | undefined
-  board.before = async (_command, _args, signal) => {
-    active = signal
-    entered.release()
-    await release.wait
-  }
-  const poll = clock.tick()
-  await entered.wait
-  assert.equal(clock.delay, undefined, 'No second timer during a poll')
+  const old = board.stream!
   await session.navigateTree(leaf, { summarize: false })
-  assert.equal(active?.aborted, true)
-  release.release()
-  await poll
+  assert.equal(old.signal.aborted, true)
+  old.send(board.events.at(-1)!)
+  assert.equal(board.stream, undefined)
+  assert.ok(!board.calls.some((call) => call.command === 'poll'))
   assert.equal(clock.delay, undefined)
   assert.equal(steps, 2)
   assert.equal(board.events[1]?.state, 'queued')

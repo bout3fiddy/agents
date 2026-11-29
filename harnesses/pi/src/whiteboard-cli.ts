@@ -3,6 +3,8 @@ import { constants } from 'node:fs'
 import { access, lstat, mkdir, mkdtemp, realpath, rename, rm, stat } from 'node:fs/promises'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { parseLink } from './whiteboard-protocol.ts'
+import { listenBoard } from './whiteboard-listener.ts'
 import { invariant } from './invariant.ts'
 import { projectRoot } from './tiger-style.ts'
 import { projectTraces } from './traces.ts'
@@ -62,6 +64,7 @@ const commands = [
   'ack',
   'scene',
   'edit',
+  'directives',
   'session-list',
   'inspect',
   'attach',
@@ -70,6 +73,7 @@ export type BoardCommand = (typeof commands)[number]
 export type BoardReply = Record<string, unknown>
 export interface BoardEndpoint {
   binding: string
+  listen: (signal: AbortSignal, consume: (row: unknown) => void) => Promise<void>
   run: (command: BoardCommand, args: string[], signal: AbortSignal) => Promise<BoardReply>
 }
 
@@ -116,6 +120,22 @@ async function launch(root: string, cwd: string): Promise<[string, ...string[]]>
   throw new MissingBoardCLI()
 }
 
+// The CLI default is relative to its module, not the project running pih. An opaque wrapper
+// gives us no evidence of its installation root; only an explicit data directory works there.
+async function boardDataDirectory(cwd: string, entryPath: string) {
+  if (process.env.BOARD_DATA_DIR !== undefined) {
+    return realpath(resolve(cwd, process.env.BOARD_DATA_DIR))
+  }
+
+  const entry = await realpath(entryPath)
+
+  if (!entry.endsWith('/src/cli/main.ts')) {
+    throw new Error('Cannot locate prepared whiteboard binding')
+  }
+
+  return realpath(resolve(dirname(entry), '../../data'))
+}
+
 export function boardId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{16}$/.test(value)
 }
@@ -140,7 +160,7 @@ async function bindingPath(root: string, owner: string, target?: string) {
 }
 
 async function checkBinding(path: string, allowMissing: boolean) {
-  if ((await realpath(dirname(path))) !== dirname(path)) {
+  if ((await realpath(dirname(path)).catch(() => undefined)) !== dirname(path)) {
     throw new Error('Unsafe whiteboard binding directory')
   }
 
@@ -153,6 +173,8 @@ async function checkBinding(path: string, allowMissing: boolean) {
   if (info && (!info.isFile() || info.nlink !== 1 || (info.mode & 0o777) !== 0o600)) {
     throw new Error('Unsafe whiteboard binding; expected a private regular file (0600)')
   }
+
+  return Boolean(info)
 }
 
 // Even nested scene and edit reply fields must never expose binding credentials.
@@ -239,9 +261,7 @@ function commandFailure(command: BoardCommand, failure: unknown, exit?: unknown)
     }
 
     if (code === 'binding_install_failed') {
-      return new AttachNeedsInspection(
-        'The assignment was saved but its binding was not installed. Choose the same board again.',
-      )
+      return uncertainAttach()
     }
 
     if (!named) {
@@ -278,9 +298,10 @@ function commandFailure(command: BoardCommand, failure: unknown, exit?: unknown)
 
 export class AttachNeedsInspection extends Error {}
 export class AttachDeliveryInFlight extends AttachNeedsInspection {}
+class AmbiguousAttachment extends AttachNeedsInspection {}
 
 function uncertainAttach() {
-  return new AttachNeedsInspection(
+  return new AmbiguousAttachment(
     'The assignment may have changed without a usable binding. Choose the same board to recover.',
   )
 }
@@ -407,21 +428,54 @@ export async function openBoardEndpoint(
       throw await mismatch(protocolNumber(response.protocol), signal)
     }
 
-    if (link) {
-      await checkBinding(binding, false)
-    }
-
     return response
+  }
+
+  async function refresh(prior: string, signal: AbortSignal) {
+    await checkBinding(prior, false)
+    const directory = await mkdtemp(join(dirname(binding), '.refresh-'))
+    const out = join(directory, 'binding.json')
+
+    try {
+      const args = [
+        '--owner',
+        owner,
+        '--binding',
+        prior,
+        '--out',
+        out,
+        '--protocol',
+        String(requested),
+        '--native',
+      ]
+      const reply = await invoke('link', args, signal)
+      const { link } = parseLink(reply, owner, out)
+
+      if (target && link.session !== target) {
+        throw new Error('Reopened whiteboard did not match the recorded board')
+      }
+
+      await checkBinding(out, false)
+      signal.throwIfAborted()
+      await rename(out, binding)
+      return { ...reply, binding_file: binding }
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
   }
 
   return {
     binding,
+    async listen(signal, consume) {
+      await checkBinding(binding, false)
+      return listenBoard(bin, prefix, cwd, binding, signal, consume)
+    },
     async run(command, args, signal) {
       if (!commands.includes(command)) {
         throw new Error('Unsupported whiteboard command')
       }
 
-      if (command === 'session-list') {
+      if (command === 'session-list' || command === 'directives') {
         return invoke(command, [], signal)
       }
 
@@ -437,12 +491,54 @@ export async function openBoardEndpoint(
           return reply
         }
 
-        return installAttached(
-          binding,
-          target,
-          (out) => invoke(command, [...argv, ...args, '--out', out], signal),
-          signal,
-        )
+        const [
+          revisionKey,
+          revision,
+          leaveKey,
+          leave,
+          displaceKey,
+          displace,
+          interruptKey,
+          recovery,
+        ] = args
+
+        if (
+          args.length !== 8 ||
+          revisionKey !== '--revision' ||
+          !/^[a-f0-9]{64}$/.test(revision ?? '') ||
+          leaveKey !== '--leave' ||
+          (leave !== '~' && !boardId(leave)) ||
+          displaceKey !== '--displace' ||
+          (displace !== '~' && !/^[a-zA-Z0-9_-]{1,128}$/.test(displace ?? '')) ||
+          interruptKey !== '--interrupt' ||
+          (recovery !== '~' && !/^[a-f0-9]{64}$/.test(recovery ?? ''))
+        ) {
+          throw new Error('Invalid scoped whiteboard attachment')
+        }
+
+        try {
+          return await installAttached(
+            binding,
+            target,
+            (out) => invoke(command, [...argv, ...args, '--out', out], signal),
+            signal,
+          )
+        } catch (error) {
+          if (!(error instanceof AmbiguousAttachment)) {
+            throw error
+          }
+
+          signal.throwIfAborted()
+
+          try {
+            const boardData = await boardDataDirectory(cwd, prefix[0] ?? bin)
+            await refresh(join(boardData, 'bindings', revision + '.json'), signal)
+            return { status: 'success', code: 'attached', session: target }
+          } catch {
+            signal.throwIfAborted()
+            throw error
+          }
+        }
       }
 
       const link = command === 'link'
@@ -451,14 +547,25 @@ export async function openBoardEndpoint(
         invariant(args.length === 1 && args[0] === '--native', 'Only native links may be opened')
       }
 
-      await checkBinding(binding, link && !target)
+      const exists = await checkBinding(binding, link && !target)
+
+      if (link && exists) {
+        return refresh(binding, signal)
+      }
+
       const argv = link ? ['--owner', owner, '--out', binding] : ['--binding', binding]
 
       if (link || command === 'poll') {
         argv.push('--protocol', String(requested))
       }
 
-      return invoke(command, [...argv, ...args], signal)
+      const reply = await invoke(command, [...argv, ...args], signal)
+
+      if (link) {
+        await checkBinding(binding, false)
+      }
+
+      return reply
     },
   }
 }

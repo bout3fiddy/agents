@@ -8,18 +8,14 @@ import type {
   SessionEntry,
 } from '@earendil-works/pi-coding-agent'
 import { invariant } from './invariant.ts'
-import {
-  BoardCommandFailed,
-  BoardUpgradeRequired,
-  MissingBoardCLI,
-  object,
-  type BoardEndpoint,
-} from './whiteboard-cli.ts'
+import { BoardCommandFailed, object, type BoardEndpoint } from './whiteboard-cli.ts'
+import { listenerFailure } from './whiteboard-listener.ts'
 import { editFileBytes, editReceipt, editRequest, nativeScene } from './whiteboard-native.ts'
 import {
   batchLimit,
   boardArguments,
   parsePoll,
+  streamEvent,
   sameBoard,
   type BoardEvent,
   type BoardInput,
@@ -45,6 +41,20 @@ async function editFile(path: string) {
   }
 }
 
+// The SDK invalidates the sessionManager getter on dispose, even without a shutdown event.
+// Check it synchronously before using any captured context after an asynchronous boundary.
+export function boardSessionCurrent(ctx: ExtensionContext, owner: string, signal?: AbortSignal) {
+  if (signal?.aborted) {
+    return false
+  }
+
+  try {
+    return ctx.sessionManager.getSessionId() === owner
+  } catch {
+    return false
+  }
+}
+
 export const boardMessage = 'pi-whiteboard-events'
 export interface BoardClock {
   now: () => number
@@ -62,7 +72,12 @@ export const boardClock: BoardClock = {
 }
 
 /** Only look up receipts for this bounded set of outstanding IDs, not the lifetime of a board. */
-function receipts(entries: SessionEntry[], link: BoardLink, events: BoardEvent[]) {
+function receipts(
+  entries: SessionEntry[],
+  link: BoardLink,
+  events: BoardEvent[],
+  scope: 'board' | 'owner',
+) {
   const missing = new Set(events.map((event) => event.id))
   let lastWake = -Infinity
 
@@ -77,7 +92,7 @@ function receipts(entries: SessionEntry[], link: BoardLink, events: BoardEvent[]
 
     if (
       !object(details) ||
-      details.owner !== link.owner ||
+      (scope === 'owner' && details.owner !== link.owner) ||
       details.session !== link.session ||
       !Array.isArray(details.ids) ||
       details.ids.length > batchLimit
@@ -132,10 +147,11 @@ function wakeBatch(events: BoardEvent[], missing: Set<string>) {
 export class BoardFeed {
   private flight?: Promise<ReturnType<typeof parsePoll>>
   private cancelTimer?: () => void
-  private failures = 0
+  private stream?: AbortController
+  private closed?: Promise<void>
+  private unavailable = false
   private events: BoardEvent[] = []
   private nextWake = -Infinity
-  private seen = new Set<string>()
   private acting = false
   private paused = false
   private receiving?: Promise<void>
@@ -152,12 +168,13 @@ export class BoardFeed {
     private readonly endpoint: BoardEndpoint,
     private readonly signal: AbortSignal,
     private readonly clock: BoardClock,
+    readonly instructions: string,
   ) {}
 
   private current() {
     this.signal.throwIfAborted()
 
-    if (this.ctx.sessionManager.getSessionId() !== this.link.owner) {
+    if (!boardSessionCurrent(this.ctx, this.link.owner)) {
       throw new Error('Whiteboard session changed')
     }
   }
@@ -168,16 +185,7 @@ export class BoardFeed {
       .run('poll', [], this.signal)
       .then((data) => {
         this.current()
-        const status = parsePoll(data, this.link)
-        this.events = status.events
-
-        if (this.seen.size) {
-          this.seen = new Set(
-            this.events.map((event) => event.id).filter((id) => this.seen.has(id)),
-          )
-        }
-
-        return status
+        return parsePoll(data, this.link)
       })
       .finally(() => {
         this.flight = undefined
@@ -190,6 +198,7 @@ export class BoardFeed {
     await this.endpoint.run('ack', ['--event', event.id, '--state', 'received'], this.signal)
     this.current()
     event.state = 'received'
+    this.events = this.events.filter((row) => row.id !== event.id)
   }
 
   // Pi buffers setup entries (including a first idle wake) until a user or assistant message.
@@ -216,8 +225,17 @@ export class BoardFeed {
       return
     }
 
-    const { missing } = receipts(this.ctx.sessionManager.getBranch(), this.link, queued)
+    const { missing } = receipts(this.ctx.sessionManager.getBranch(), this.link, queued, 'owner')
 
+    const { missing: neverDelivered } = receipts(
+      this.ctx.sessionManager.getEntries(),
+      this.link,
+      queued,
+      'board',
+    )
+    this.events = this.events.filter(
+      (event) => !missing.has(event.id) || neverDelivered.has(event.id),
+    )
     const ready = queued.filter((event) => !missing.has(event.id))
     const start = 1 + ready.findIndex((event) => event.id === this.retryAfter)
 
@@ -238,21 +256,16 @@ export class BoardFeed {
       return
     }
 
-    const candidates = this.events.filter((event) => !this.seen.has(event.id))
-
-    if (!candidates.length) {
-      return
-    }
+    const candidates = this.events
 
     // Sibling branches may already have consumed a wake. Never import their conversation or
     // authorize an ACK from them; consult only receipt IDs for this owner and bound board.
-    const { missing, lastWake } = receipts(ctx.sessionManager.getEntries(), this.link, candidates)
-
-    for (const event of candidates) {
-      if (!missing.has(event.id)) {
-        this.seen.add(event.id)
-      }
-    }
+    const { missing, lastWake } = receipts(
+      ctx.sessionManager.getEntries(),
+      this.link,
+      candidates,
+      'board',
+    )
 
     if (!missing.size || time < lastWake + 5000) {
       return
@@ -299,77 +312,94 @@ export class BoardFeed {
     }
   }
 
-  schedule() {
-    this.cancelTimer = this.clock.after(this.failures >= 5 ? 10000 : 2000, async () => {
-      try {
+  start() {
+    this.current()
+    const stream = new AbortController()
+    this.stream = stream
+    const signal = AbortSignal.any([stream.signal, this.signal])
+    this.unavailable = false
+    this.closed = this.endpoint
+      .listen(signal, (row) => {
+        signal.throwIfAborted()
         this.current()
-      } catch {
+        const event = streamEvent(row, this.link)
+        const index = this.events.findIndex((previous) => previous.id === event.id)
 
-        // The SDK can dispose an extension context without a shutdown event.
-        return
-      }
-
-      if (this.paused) {
-        this.schedule()
-        return
-      }
-
-      let polled = false
-
-      try {
-        await this.poll()
-        this.current()
-        polled = true
-
-        try {
-          if (!this.acting) {
-            this.receiving = this.reconcile()
-            await this.receiving
+        if (event.state !== 'queued') {
+          if (index >= 0) {
+            this.events.splice(index, 1)
           }
-        } finally {
+        } else if (index < 0) {
+          if (this.events.length >= 64) {
+            throw new Error('Whiteboard event queue full')
+          }
 
-          // A rejected receipt must not suppress independent, newly polled requests.
-          this.deliverIdle()
+          this.events.push(event)
+          this.schedule()
         }
-
-        if (this.failures >= 5) {
-          this.ctx.ui.notify('Whiteboard listener recovered.', 'info')
-        }
-
-        this.failures = 0
-      } catch (error) {
-        if (this.signal.aborted) {
-          return
-        }
-
-        if (!polled) {
-          this.events = []
-        }
-
-        if (error instanceof MissingBoardCLI || error instanceof BoardUpgradeRequired) {
-          this.ctx.ui.notify(error.message, 'error')
-          return
-        }
-
-        if (++this.failures === 5) {
+      })
+      .catch((error: unknown) => {
+        if (boardSessionCurrent(this.ctx, this.link.owner, signal)) {
           this.ctx.ui.notify(
-            'Whiteboard listener unavailable. Retrying every 10 seconds. Check /start_whiteboard.',
+            `${listenerFailure(error)}. Check ownership and /start_whiteboard.`,
             'warning',
           )
         }
+      })
+      .finally(() => {
+        this.unavailable = true
+        this.events = []
+        this.cancelTimer?.()
+        this.cancelTimer = undefined
+      })
+  }
+
+  // This local timer batches streamed events and retries durable receipts; it never polls.
+  private schedule() {
+    if (
+      this.cancelTimer ||
+      this.receiving ||
+      this.paused ||
+      !this.events.length ||
+      this.signal.aborted
+    ) {
+      return
+    }
+
+    this.cancelTimer = this.clock.after(2000, async () => {
+      this.cancelTimer = undefined
+
+      if (!boardSessionCurrent(this.ctx, this.link.owner, this.signal)) {
+        await this.stop()
+        return
+      }
+
+      try {
+        if (!this.acting) {
+          this.receiving = this.reconcile()
+          await this.receiving
+        }
+      } catch {
+        // The next attempt starts after the failed ID. Never expose a CLI diagnostic.
       } finally {
         this.receiving = undefined
       }
 
-      if (!this.signal.aborted) {
+      if (!boardSessionCurrent(this.ctx, this.link.owner, this.signal)) {
+        await this.stop()
+        return
+      }
+
+      if (!this.unavailable && !this.paused) {
+        this.deliverIdle()
         this.schedule()
       }
     })
   }
 
-  // No old-board actions or cached wakes may cross an assignment change. The timer stays owned
-  // by this generation on a refusal and its next poll must authenticate before delivering again.
-  pause() {
+  // Drain the old process before committing. On refusal, a new authenticated stream replays
+  // outstanding requests; never reuse the previous stream’s cached events.
+  async pause() {
     this.current()
 
     if (!this.ctx.isIdle() || this.acting || this.flight || this.receiving || this.paused) {
@@ -378,13 +408,21 @@ export class BoardFeed {
 
     this.events = []
     this.paused = true
+    await this.stop()
     return () => {
-      this.paused = false
+      if (boardSessionCurrent(this.ctx, this.link.owner, this.signal)) {
+        this.paused = false
+        this.start()
+      }
     }
   }
 
   stop() {
     this.cancelTimer?.()
+    this.cancelTimer = undefined
+    this.stream?.abort()
+    this.events = []
+    return this.closed
   }
 
   async action(input: BoardInput, cancel?: AbortSignal) {
@@ -412,8 +450,24 @@ export class BoardFeed {
       const status = await this.poll()
       signal.throwIfAborted()
 
+      const privateEvents = status.events.filter((event) => !event.include_sketch)
+
       if (input.action === 'status') {
+        if (privateEvents.length) {
+          const { sketch_hash: _hash, ...publicStatus } = status
+          return publicStatus
+        }
+
         return status
+      }
+
+      if (
+        (input.action === 'scene' || input.action === 'edit') &&
+        privateEvents.length &&
+        receipts(this.ctx.sessionManager.getBranch(), this.link, privateEvents, 'owner').missing
+          .size < privateEvents.length
+      ) {
+        throw new Error('Finish the delivered words-only request without accessing the scene')
       }
 
       // One answer per delivered request on this board: a finished, foreign or undelivered
@@ -427,7 +481,7 @@ export class BoardFeed {
 
         if (
           !(await this.flushed()) ||
-          receipts(this.ctx.sessionManager.getBranch(), this.link, [event]).missing.size
+          receipts(this.ctx.sessionManager.getBranch(), this.link, [event], 'owner').missing.size
         ) {
           throw new Error('Whiteboard event has not been delivered in this conversation')
         }
